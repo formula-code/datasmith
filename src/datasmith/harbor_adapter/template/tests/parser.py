@@ -23,6 +23,9 @@ import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
+from runpy import run_path
+
+_checks = run_path(str(Path(__file__).with_name("timing_decision.py")))
 
 LOG_DIR = Path(os.environ.get("T_BENCH_TASK_LOGS_PATH", "/logs/artifacts"))
 LSV_DIR = LOG_DIR / "lsv"
@@ -38,7 +41,7 @@ def load_lsv_results(lsv_dir: Path) -> dict:
     if not path.exists():
         print(f"WARNING: {path} not found")
         return {}
-    return json.loads(path.read_text())
+    return _checks["read_object"](path)
 
 
 def compute_per_benchmark_speedups(benchmarks: dict) -> dict[str, float]:
@@ -225,7 +228,9 @@ def load_test_results(log_dir: Path) -> tuple[bool | None, float, dict]:
         print(f"[parser] WARNING: {path} not found; tests_passed=None (never ran)")
         return None, 0.0, {}
 
-    raw = json.loads(path.read_text())
+    raw = _checks["read_object"](path)
+    if not raw:
+        return None, 0.0, {}
     if raw.get("pytest_skipped"):
         print(f"[parser] pytest skipped ({raw['pytest_skipped']}); tests_passed=None (never ran)")
         return None, 0.0, raw
@@ -238,7 +243,8 @@ def load_test_results(log_dir: Path) -> tuple[bool | None, float, dict]:
         summary.get(k, 0) for k in ("passed", "failed", "error", "skipped")
     )
 
-    tests_passed = exit_code == 0 and failed == 0
+    regressed = _checks["pytest_regressed"](raw)
+    tests_passed = False if regressed or failed else (exit_code == 0 if total_tests else None)
     success_ratio = (total_tests - failed) / total_tests if total_tests > 0 else 1.0
 
     return tests_passed, success_ratio, raw
@@ -282,8 +288,10 @@ def summarize_snapshots(log_dir: Path) -> dict:
         except (json.JSONDecodeError, OSError):
             continue
         out["summaries"][name] = data
-        out["verify_ran"] = True
-        if data.get("passed") is False:
+        verdict = _checks["snapshot_summary_verdict"](data) if isinstance(data, dict) else None
+        if verdict is not None:
+            out["verify_ran"] = True
+        if verdict is False:
             regressions.append(Path(match_path).name)
     if not out["verify_ran"]:
         print("[parser] No snapshot summaries found; snapshots_passed=None (verify did not run).")
@@ -594,10 +602,14 @@ def _pytest_status() -> dict:
         st = json.loads((LOG_DIR / "pytest_status.json").read_text())
     except (OSError, ValueError):
         st = {}
+    wide = _checks["read_object"](LOG_DIR / "test_results.json").get("regression_wide") or {}
     return {
         "pytest_runner_exit_code": st.get("runner_exit_code"),
         "pytest_timed_out": bool(st.get("timed_out")),
         "pytest_base_also_timed_out": bool(st.get("base_also_timed_out")),
+        "pytest_wide_timed_out": bool(st.get("wide_timed_out") or wide.get("timed_out")
+                                     or wide.get("confirmation_timed_out") or (wide.get("base") or {}).get("base_timed_out")),
+        "pytest_inconclusive": bool(st.get("inconclusive")) or bool(st.get("base_also_timed_out")),
     }
 
 
@@ -611,6 +623,7 @@ def _snapshot_status() -> dict:
         "snapshot_timed_out": bool(st.get("timed_out")),
         "snapshot_base_exit_code": st.get("base_exit_code"),
         "snapshot_base_also_timed_out": bool(st.get("base_also_timed_out")),
+        "snapshot_download": _checks["read_object"](LOG_DIR / "snapshot_download.json").get("state"),
     }
 
 
@@ -801,7 +814,9 @@ def main() -> None:
     measure_results = lsv_results.get("measure", {}) or {}
     benchmarks = measure_results.get("benchmarks", {}) or {}
     # test.sh skips the timing with an error when the timed trees would not be the agent's and setup's.
-    lsv_error = measure_results.get("error") or lsv_skip.get("error")
+    lsv_error = lsv_skip.get("error") or measure_results.get("error")
+    if lsv_skipped == "lsv_runner_failed":
+        benchmarks = {}
 
     # Compute speedups (baseline/current from LSV)
     speedups = compute_per_benchmark_speedups(benchmarks)

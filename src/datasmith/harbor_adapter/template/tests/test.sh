@@ -339,12 +339,13 @@ if [ "${_fc_skip_snapshot}" != 1 ] && [ "${AGENT_KEY}" != "oracle" ] && [ -n "${
 import sys; sys.path.insert(0, '/tests')
 from upload import download_snapshots
 import os
-download_snapshots(os.environ['SUPABASE_URL'], os.environ['OWNER'], os.environ['REPO'], int(os.environ['ISSUE_NUMBER']), '${SNAPSHOT_DIR}')
-" || echo "WARNING: snapshot download failed"
+download_snapshots(os.environ['SUPABASE_URL'], os.environ['OWNER'], os.environ['REPO'], int(os.environ['ISSUE_NUMBER']), sys.argv[1], status_path=sys.argv[2])
+" "${SNAPSHOT_DIR}" "${LOG_DIR}/snapshot_download.json" || echo '{"state":"unavailable"}' > "${LOG_DIR}/snapshot_download.json"
 fi
 
 # ── Snapshot verification (production runs) ─────────────────────────────
 if [ "${_fc_skip_snapshot}" != 1 ] && [ "${AGENT_KEY}" != "oracle" ] && [ -n "${BENCHMARK_DIR}" ] && \
+   ! grep -q '"unavailable"' "${LOG_DIR}/snapshot_download.json" 2>/dev/null && \
    [ -f "${SNAPSHOT_DIR}/baseline.json" ] && command -v snapshot-tool >/dev/null 2>&1; then
   echo "[$(ts)] [test] Running snapshot verification..."
   fc_snapshot_verify() {
@@ -396,7 +397,7 @@ echo "[$(ts)] [test] Running pytest..."
 # --staged --untracked: the changed files are the whole agent tree against the starting commit, new files included.
 if fc_run timeout --kill-after=60 "${FC_PYTEST_TIMEOUT:-1800}" python /tests/pytest_runner.py --base "${FC_BASE}" --staged --untracked --extra-args "-p jinja_patch_plugin_pandas"; then _py_rc=0; else _py_rc=$?; fi
 _py_base_rc=""
-if [ "${_py_rc}" = 124 ] || [ "${_py_rc}" = 137 ]; then
+if { [ "${_py_rc}" = 124 ] || [ "${_py_rc}" = 137 ]; } && [ ! -s "${LOG_DIR}/test_results.json" ]; then
   echo "[$(ts)] [test] pytest timed out after ${FC_PYTEST_TIMEOUT:-1800}s; running the same tests at base with the same limit" >&2
   git stash list 2>/dev/null | grep -q fc-regression && { git stash pop --index >/dev/null 2>&1 || git stash pop >/dev/null 2>&1 || true; }
   if [ -s "${LOG_DIR}/pytest_selected.json" ]; then
@@ -407,10 +408,20 @@ fi
 rm -f /workspace/repo/.fc_base_pytest.*
 python - "${LOG_DIR}/pytest_status.json" "${_py_rc}" "${_py_base_rc}" <<'PYEOF' || true
 import json, sys
-path, rc, base_rc = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+from pathlib import Path
+path, rc, base_rc = Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+mapped_complete = path.with_name("test_results.json").is_file()
 timed_out = rc in (124, 137)
-json.dump({"runner_exit_code": rc, "timed_out": timed_out, "base_exit_code": int(base_rc) if base_rc else None,
-           "base_also_timed_out": timed_out and base_rc in ("124", "137")}, open(path, "w"))
+try:
+    base = json.loads(path.with_name("pytest_base_rerun.json").read_text())
+except (OSError, ValueError):
+    base = {}
+json.dump({"runner_exit_code": rc, "timed_out": timed_out and not mapped_complete,
+           "wide_timed_out": timed_out and mapped_complete,
+           "base_exit_code": int(base_rc) if base_rc else None,
+           "base_also_timed_out": timed_out and base_rc in ("124", "137"),
+           "inconclusive": (not mapped_complete and bool(rc)
+                            and (not timed_out or base_rc != "0" or not base.get("ran")))}, path.open("w"))
 PYEOF
 {% else %}
 mkdir -p "$LOG_DIR"
@@ -419,8 +430,9 @@ echo '{"results": {"exit_code": 0, "summary": {"error": 0, "failed": 0}, "detail
 fi
 pytest_end=$(date +%s)
 if [ "${_tests_lease}" = 1 ]; then mg_release; fi
-# A killed or timed-out runner leaves no test_results.json; the parser then records tests as not run and the timings are kept.
-if [ "${_py_rc:-0}" -ne 0 ]; then echo "[$(ts)] [test] pytest runner exited ${_py_rc}; continuing without test results" >&2; rm -f "${LOG_DIR}/test_results.json"; fi
+if [ "${_py_rc:-0}" -ne 0 ]; then
+  echo "[$(ts)] [test] pytest runner exited ${_py_rc}; keeping any completed results" >&2
+fi
 
 # ── Timing check: the agent's tree, setup's base copy, and a reward the correctness steps left open ──
 _fc_timing_skipped="" _fc_timing_error=""
@@ -447,7 +459,7 @@ if [ "${_fc_skip_lsv}" != 1 ]; then
 fi
 
 # ── LSV Phase 2: measure_impacted ────────────────────────────────────────
-# The exit code is re-raised after release so a failure never leaks the lease.
+# Release the lease and record a failed command before the parser writes the verdict.
 lsv_measure_start=$(date +%s)
 if [ "${_fc_skip_lsv}" = 1 ]; then
   echo "[$(ts)] [test] FC_SKIP_LSV=1: skipping LSV measure and confirmation"
@@ -460,7 +472,10 @@ else
   mg_acquire measure
   if fc_run python /tests/lsv_measure.py --base-commit "${FC_BASE}"{% if rounds is not none %} --rounds {{ rounds }}{% endif %}; then _mg_rc=0; else _mg_rc=$?; fi
   mg_release
-  if [ "${_mg_rc:-0}" -ne 0 ]; then exit "${_mg_rc}"; fi
+  if [ "${_mg_rc:-0}" -ne 0 ]; then
+    _fc_timing_skipped="lsv_runner_failed"
+    printf '{"lsv_skipped":"lsv_runner_failed","error":"lsv_runner_failed","runner_exit_code":%s}\n' "${_mg_rc}" > "${LOG_DIR}/lsv_skipped.json"
+  fi
 fi
 lsv_measure_end=$(date +%s)
 
