@@ -213,6 +213,7 @@ LOG_DIR={tmp_path}; FC_BASE=BASE; FC_REBUILD_CMD="bash rebuild"; export FC_REBUI
 ts() {{ date +%s; }}
 mg_acquire() {{ echo "acquire $1" >> {tmp_path}/calls; }}
 mg_release() {{ echo release >> {tmp_path}/calls; }}
+fc_run() {{ "$@"; }}
 python() {{ if [ "$1" = -c ]; then {sys.executable} "$@"; else echo "measure FC_REBUILD_CMD=[$FC_REBUILD_CMD] $*" >> {tmp_path}/calls; fi; }}
 {_confirm_block().replace("/tests", str(tests))}
 echo DONE
@@ -227,7 +228,7 @@ def test_test_sh_runs_the_confirmation_inside_the_gate(tmp_path):
     calls = _run_block(tmp_path, {"theta_default": 0.03, "rounds": 5, "oracle_up": ["c"]})
     assert calls[0] == "acquire confirm" and calls[2] == "release" and len(calls) == 3
     assert calls[1] == (
-        f"measure FC_REBUILD_CMD=[] {tmp_path}/tests/lsv_measure.py --base-commit BASE "
+        f"measure FC_REBUILD_CMD=[bash rebuild] {tmp_path}/tests/lsv_measure.py --base-commit BASE "
         f"--only {tmp_path}/lsv/confirm_set.json --rounds 5 --out lsv_measure_confirm.json"
     )
     assert json.loads((tmp_path / "lsv" / "confirm_set.json").read_text())["ids"] == ["a", "c"]

@@ -17,6 +17,7 @@ FP = {
     "numba_num_threads": "2",
     "lsv_rounds": 5,
     "lsv_commit": "fc16ba47239f68b93c335be22b1d2c37d259667c",
+    "dependency_survey_version": 2,
 }
 
 
@@ -57,8 +58,9 @@ def test_missing_or_stale_remeasures(m, image, head):
 
 
 def test_fingerprint_has_every_field(m):
-    assert set(m.env_fingerprint(5)) == set(FP)
-    assert m.env_fingerprint(5)["usable_cpus"] >= 1
+    fp = m.env_fingerprint(5, survey_version=2)
+    assert set(fp) == set(FP)
+    assert fp["usable_cpus"] >= 1
 
 
 def test_dockerfile_bounds_build_to_trial_cpus():
@@ -85,6 +87,15 @@ def test_paired_reuse_ignores_cpu_and_rounds(m):
     assert m.image_reuse_reason(_image(), "abc", trial, paired=True) is None
     old_build = {k: v for k, v in FP.items() if k not in ("os_cpu_count", "affinity_cpus", "cpu_limit")}
     assert m.image_reuse_reason(_image(env_fingerprint=old_build), "abc", trial, paired=True) is None
+
+
+def test_legacy_dependency_survey_requires_regeneration(m):
+    old = {k: v for k, v in FP.items() if k != "dependency_survey_version"}
+    assert "dependency_survey_version" in m.image_reuse_reason(_image(env_fingerprint=old), "abc", FP, paired=True)
+
+
+def test_unpaired_baseline_requires_timings(m):
+    assert m.image_reuse_reason(_image(baseline_timed=False), "abc", FP) == "image baseline contains coverage only"
 
 
 @pytest.mark.parametrize(

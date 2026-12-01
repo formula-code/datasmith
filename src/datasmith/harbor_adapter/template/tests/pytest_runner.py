@@ -12,6 +12,7 @@ import sys
 import time
 from glob import glob
 from pathlib import Path
+from runpy import run_path
 
 # --------------------------- Utilities ---------------------------
 
@@ -213,8 +214,10 @@ def discover_test_files_from_changed(changed_files, repo_root):
 
 
 _TEST_DIRS = ("tests", "test", "_tests")
-_COMPILED_SOURCE = re.compile(r"\.(pyx|pxd|pxi|c|cc|cpp|cxx|h|hh|hpp|f|f90|cu)(\.in|\.src|\.tp)?$")
-_BUILD_FILE = re.compile(r"(^|/)(setup\.py|setup\.cfg|pyproject\.toml|meson\.build|CMakeLists\.txt)$")
+# The rendered helper lives alongside the runner, including when loaded by file.
+_build_inputs = run_path(str(Path(__file__).with_name("build_inputs.py")))
+_is_compiled_source = _build_inputs["is_compiled_source"]
+_requires_rebuild = _build_inputs["requires_rebuild"]
 _GENERIC_TOKENS = {"src", "template", "templates", "cy", "impl", "test", "tests", "lib", "core"}
 
 
@@ -252,7 +255,7 @@ def _tokens(path):
 
 def compiled_tests_fallback(changed_files, repo_root, max_files=12):
     """Test files of the packages that build the changed compiled sources, best name matches first."""
-    compiled = [p for p in changed_files if _COMPILED_SOURCE.search(p) or _BUILD_FILE.search(p)]
+    compiled = [p for p in changed_files if _requires_rebuild(p)]
     dirs = {}
     for path in compiled:
         found = _nearest_tests_dir(path, repo_root)
@@ -473,7 +476,7 @@ def run_wide_check(changed_files, ran_ids, extra_args, repo_root, budget, base_r
     failures run at base. (rich#3546: a rich/text.py change broke tests/test_card.py, which no name maps to.)"""
     dirs = []
     for path in changed_files:
-        if is_test_file(path) or not (python_file(path) or _COMPILED_SOURCE.search(path)):
+        if is_test_file(path) or not (python_file(path) or _is_compiled_source(path)):
             continue
         found = _nearest_tests_dir(path, repo_root)
         if found and found not in dirs:

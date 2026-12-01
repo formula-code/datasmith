@@ -435,7 +435,7 @@ def _lsv_commit() -> str | None:
         return None
 
 
-def env_fingerprint(rounds: int) -> dict:
+def env_fingerprint(rounds: int, survey_version: int) -> dict:
     """Conditions the baseline timing depends on; the image baseline is reused only when all match."""
     cpu_model = None
     try:
@@ -455,11 +455,12 @@ def env_fingerprint(rounds: int) -> dict:
         "numba_num_threads": os.environ.get("NUMBA_NUM_THREADS"),
         "lsv_rounds": rounds,
         "lsv_commit": _lsv_commit(),
+        "dependency_survey_version": survey_version,
     }
 
 
 # Paired timing measures both sides in the trial and reads only the deps DB, which depends on neither CPUs nor rounds.
-PAIRED_KEYS = ("lsv_commit",)
+PAIRED_KEYS = ("lsv_commit", "dependency_survey_version")
 
 
 def image_timing_skipped(build_mode: bool, paired: bool = False) -> bool:
@@ -650,6 +651,8 @@ def image_reuse_reason(image_meta: dict | None, head: str | None, current_fp: di
     image_sha = image_meta.get("baseline_sha")
     if image_sha is None or image_sha != head:
         return f"baseline_sha {image_sha} != HEAD {head}"
+    if not paired and image_meta.get("baseline_timed") is False:
+        return "image baseline contains coverage only"
     image_fp = image_meta.get("env_fingerprint")
     if not isinstance(image_fp, dict):
         return "image baseline has no env_fingerprint"
@@ -750,7 +753,10 @@ def main() -> None:
         except Exception as e:  # noqa: BLE001  (a failed install must not stop the baseline)
             print(f"[{_ts()}] [lsv_init] benchmark deps step failed: {type(e).__name__}: {e}", flush=True)
 
-    from asv.contrib.lightspeed import LightspeedSession
+    from asv.contrib.lightspeed import LightspeedSession, survey
+
+    if (survey_version := getattr(survey, "DEPENDENCY_SURVEY_VERSION", None)) is None:
+        raise RuntimeError("The image's LSV predates versioned dependency surveys. Rebuild it with the current LSV_REF.")
 
     session = LightspeedSession(
         config_path,
@@ -783,7 +789,7 @@ def main() -> None:
     _image_db = Path("/opt/lsv/cache/results/.lightspeed_deps.db")
     _image_meta = Path("/opt/lsv/cache/lsv_init_results.json")
     _results_dir = OUTPUT_DIR / "results"
-    _fingerprint = env_fingerprint(args.rounds)
+    _fingerprint = env_fingerprint(args.rounds, survey_version)
     _paired = paired_mode()
     _force = True
     _reuse_reason = "image build" if _build_mode else "no image deps db"

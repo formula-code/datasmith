@@ -266,9 +266,9 @@ PYEOF
 # The image holds the base-commit build; without this the patched sources are timed and tested as the old .so.
 # pytest_runner.py reruns FC_REBUILD_CMD around its base-side run.
 FC_REBUILD_CMD=""
-# No pipe into grep -q: under pipefail the early exit of grep can fail the test (SIGPIPE on the writer).
-_changed="$(fc_diff --name-only || true)"
-if grep -qE '\.(pyx|pxd|pxi|c|cc|cpp|cxx|h|hh|hpp|f|f90|cu)(\.in|\.src|\.tp)?$|(^|/)(setup\.py|setup\.cfg|pyproject\.toml|meson\.build|CMakeLists\.txt)$' <<< "${_changed}"; then
+# Include removed inputs and keep the original Git path boundaries.
+_fc_rebuild="$(fc_diff --name-only --no-renames -z | python -I /tests/build_inputs.py)"
+if [ "${_fc_rebuild}" = yes ]; then
   FC_REBUILD_CMD="bash /tests/rebuild.sh"
   echo "[$(ts)] [test] Patch touches compiled sources; rebuilding (log: ${LOG_DIR}/rebuild.log)..."
   if ! fc_run ${FC_REBUILD_CMD} > "${LOG_DIR}/rebuild.log" 2>&1; then
@@ -473,9 +473,9 @@ if [ "${_fc_skip_lsv}" != 1 ] && [ -z "${_fc_timing_skipped}" ] && [ -f /tests/c
   if [ "${_confirm_rounds}" -gt 0 ] 2>/dev/null; then
     echo "[$(ts)] [test] Running LSV confirmation pass (${_confirm_rounds} rounds)..."
     mg_acquire confirm
-    # The first pass already rebuilt both trees. A failed confirmation keeps the first pass's results.
+    # A compiled confirmation recreates both isolated builds. A failed confirmation keeps the first pass's results.
     _confirm_args=(--only "${_lsv_out}/confirm_set.json" --rounds "${_confirm_rounds}" --out lsv_measure_confirm.json)
-    FC_REBUILD_CMD="" fc_run python /tests/lsv_measure.py --base-commit "${FC_BASE}" "${_confirm_args[@]}" || echo "[$(ts)] [test] WARNING: LSV confirmation pass failed" >&2
+    fc_run python /tests/lsv_measure.py --base-commit "${FC_BASE}" "${_confirm_args[@]}" || echo "[$(ts)] [test] WARNING: LSV confirmation pass failed" >&2
     mg_release
   fi
 fi

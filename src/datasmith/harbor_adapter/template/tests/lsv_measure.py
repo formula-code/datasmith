@@ -26,6 +26,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager, nullcontext
+from copy import copy
 from datetime import datetime, timezone
 from glob import glob
 from pathlib import Path
@@ -164,25 +165,16 @@ def find_asv_config() -> Path:
 def get_changed_files(base_commit: str) -> list[str]:
     """Files that differ from base_commit in the working tree (committed or not), plus new untracked files."""
     result = subprocess.run(
-        ["git", "diff", base_commit, "--name-only"],
+        ["git", "diff", base_commit, "--name-only", "--no-renames", "-z"],
         capture_output=True,
-        text=True,
         cwd=str(REPO_ROOT),
+        check=True,
     )
-    if result.returncode != 0:
-        print(f"WARNING: git diff failed: {result.stderr}")
-        return []
-    untracked = subprocess.run(["git", "ls-files", "--others", "--exclude-standard"], capture_output=True, text=True,
-                               cwd=str(REPO_ROOT)).stdout
-
-    files = []
-    for line in sorted(set((result.stdout + "\n" + untracked).splitlines())):
-        line = line.strip()
-        if line:
-            path = REPO_ROOT / line
-            if path.exists():
-                files.append(str(path))
-    return files
+    untracked = subprocess.check_output(
+        ["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=REPO_ROOT
+    )
+    paths = set(result.stdout.split(b"\0")) | set(untracked.split(b"\0"))
+    return [str(REPO_ROOT / os.fsdecode(path)) for path in sorted(paths) if path]
 
 
 def _finite(obj):
@@ -218,13 +210,89 @@ def base_in_place():
         os.rename(PARKED, REPO_ROOT)
 
 
-def rebuild_both_sides(cmd: str, log: Path) -> None:
-    """test.sh rebuilt only the patched tree; the base copy still holds the image's build. Build the base with the same
-    command at the same path, then the patched tree again, so the paired timing differs only by the patch."""
-    with log.open("a") as out:
-        with base_in_place():
-            subprocess.run(["bash", "-c", cmd], cwd=REPO_ROOT, stdout=out, stderr=subprocess.STDOUT, check=True)
-        subprocess.run(["bash", "-c", cmd], cwd=REPO_ROOT, stdout=out, stderr=subprocess.STDOUT, check=True)
+_BUILD_IMPORTS = """
+import hashlib, importlib, json, sys
+from pathlib import Path
+
+packages = sys.argv[1:]
+modules = {name: importlib.import_module(name) for name in packages}
+modules.update({
+    name: module for name, module in tuple(sys.modules.items())
+    if any(name == package or name.startswith(package + ".") for package in packages)
+    and (getattr(module, "__file__", None) or "").endswith((".so", ".pyd"))
+})
+seen = {}
+for name, module in modules.items():
+    files = list(getattr(module, "__path__", ()))
+    if getattr(module, "__file__", None):
+        files.insert(0, module.__file__)
+    seen[name] = []
+    for filename in files:
+        path = Path(filename).resolve()
+        entry = {"path": str(path)}
+        if path.suffix in {".so", ".pyd"}:
+            digest = hashlib.sha256()
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1 << 20), b""):
+                    digest.update(chunk)
+            entry["sha256"] = digest.hexdigest()
+        seen[name].append(entry)
+print("FC_BUILD_ORIGINS " + json.dumps(seen))
+"""
+
+
+def build_imports(python: Path, packages: list[str], roots: tuple[Path, ...]) -> dict:
+    output = subprocess.check_output(
+        [str(python), "-I", "-c", _BUILD_IMPORTS, *packages], cwd="/", text=True
+    )
+    marker = "FC_BUILD_ORIGINS "
+    line = next((line for line in reversed(output.splitlines()) if line.startswith(marker)), None)
+    if line is None:
+        raise RuntimeError("No build import evidence")
+    loaded = json.loads(line[len(marker):])
+    for name, entries in loaded.items():
+        if not entries or any(
+            not any(str(root) == os.path.commonpath((root, entry["path"])) for root in roots)
+            for entry in entries
+        ):
+            raise RuntimeError(f"{name} imported outside its paired build: {entries}")
+    return loaded
+
+
+@contextmanager
+def paired_builds(session, cmd: str, log: Path, packages: list[str]):
+    """Install each side into its own interpreter environment, using the active repo path."""
+    if not packages:
+        raise RuntimeError("No project import names for paired compiled build")
+    with tempfile.TemporaryDirectory(prefix="fc-paired-") as temp, log.open("a") as out:
+        sides, origins = {}, {}
+        for side in ("base", "patched"):
+            root = Path(temp) / side
+            subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(root)],
+                           stdout=out, stderr=subprocess.STDOUT, check=True)
+            bin_dir = root / "bin"
+            wrapper = bin_dir / "fc-python"
+            wrapper.write_text(
+                '#!/bin/sh\n'
+                'bin=$(dirname "$0")\n'
+                'unset PYTHONPATH PYTHONHOME\n'
+                'export PATH="$bin:$PATH"\n'
+                'export PYTHONPYCACHEPREFIX="$bin/../pycache"\n'
+                'exec "$bin/python" "$@"\n'
+            )
+            wrapper.chmod(0o755)
+            env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                   "VIRTUAL_ENV": str(root), "PYTHONPYCACHEPREFIX": str(root / "pycache"), "PIP_USER": "0"}
+            for key in ("PYTHONPATH", "PYTHONHOME", "PIP_TARGET", "PIP_PREFIX"):
+                env.pop(key, None)
+            with base_in_place() if side == "base" else nullcontext():
+                subprocess.run(["bash", "-c", cmd], cwd=REPO_ROOT, env=env,
+                               stdout=out, stderr=subprocess.STDOUT, check=True)
+                origins[side] = {"modules": build_imports(wrapper, packages, (REPO_ROOT.resolve(), root.resolve())),
+                                 "interpreter": str(wrapper)}
+            sides[side] = copy(session)
+            sides[side]._python = str(wrapper)
+        yield sides, origins
 
 
 TEMP_ROOTS = (Path("/tmp"),)
@@ -245,14 +313,14 @@ def drop_new_temp_entries():
                 p.unlink(missing_ok=True)
 
 
-def run_paired(run, k: int) -> list[dict]:
+def run_paired(run, k: int, *, run_base=None) -> list[dict]:
     """k rounds in A-B-B-A order; run() times the tree at REPO_ROOT and returns {bid: seconds}."""
     rounds = []
     for i in range(k):
         r = {}
         for side in ("base", "patched") if i % 2 == 0 else ("patched", "base"):
             with base_in_place() if side == "base" else nullcontext(), drop_new_temp_entries():
-                r[side] = run()
+                r[side] = (run_base if side == "base" and run_base is not None else run)()
         rounds.append(r)
     return rounds
 
@@ -291,14 +359,14 @@ class DiscoveryFailed(RuntimeError):
         self.side = side
 
 
-def load_benchmarks_or_side(session):
+def load_benchmarks_or_side(session, base_session=None):
     """The benchmark suite; on failure, which side cannot load it ("patched" when the base copy can)."""
     try:
         return session._load_benchmarks()
     except Exception as e:  # noqa: BLE001
         try:
             with base_in_place():
-                session._load_benchmarks()
+                (base_session or session)._load_benchmarks()
             side = "patched"
         except Exception:  # noqa: BLE001
             side = "both"
@@ -353,7 +421,7 @@ def write_confirm_set(conf_path: str, out_dir: str) -> int:
     return int(conf.get("rounds", 6)) if ids else 0
 
 
-def measure_paired(session, changed: list[str], args, only: set | None = None) -> dict:
+def measure_paired(session, changed: list[str], args, only: set | None = None, *, base_session=None) -> dict:
     """Time LSV's diff-selected benchmarks on the base copy and the patched repo, alternating in one container.
     only: keep just these benchmark ids (LSV still has to select them)."""
     from asv.contrib.lightspeed.deps_db import LightspeedDB
@@ -365,7 +433,7 @@ def measure_paired(session, changed: list[str], args, only: set | None = None) -
     if not session.deps_db_path.exists():
         raise RuntimeError(f"Dependency database not found: {session.deps_db_path}")
     os.chdir("/")
-    benchmarks = load_benchmarks_or_side(session)
+    benchmarks = load_benchmarks_or_side(session, base_session) if base_session else load_benchmarks_or_side(session)
     db = LightspeedDB(str(session.deps_db_path))
     changes = changed_files_with_fingerprints(changed, db.get_stored_fshas())
     names = {bid.name for bid in db.get_affected_benchmark_ids(changes)}
@@ -383,12 +451,19 @@ def measure_paired(session, changed: list[str], args, only: set | None = None) -
     extra = _timing_params(1, args.repeat, args.warmup_time)
     params: dict = {}
 
-    def run() -> dict:
-        deltas = _extract_deltas(run_benchmarks(selected, env, extra_params=extra, launch_method=launch), selected, {})
+    def run(side_env=env) -> dict:
+        deltas = _extract_deltas(run_benchmarks(selected, side_env, extra_params=extra, launch_method=launch), selected, {})
         params.update({bid: d.params for bid, d in deltas.items()})
         return {bid: d.current for bid, d in deltas.items() if d.current is not None and math.isfinite(d.current)}
 
-    rounds = run_paired(run, args.rounds) if names else []
+    rounds = []
+    if names:
+        if base_session:
+            launch = "spawn"
+            base_env = base_session._get_env()
+            rounds = run_paired(run, args.rounds, run_base=lambda: run(base_env))
+        else:
+            rounds = run_paired(run, args.rounds)
     stats = paired_stats(rounds, (args.rounds + 1) // 2)
     if only is not None:
         # Only the listed ids are reported.
@@ -490,8 +565,10 @@ def main() -> None:
 
     from project_imports import config_packages, shadowed
 
+    rebuild = os.environ.get("FC_REBUILD_CMD") if BASE_COPY.is_dir() else None
+    packages = config_packages(changed, skip=session.benchmark_dir)
     try:
-        shadow = shadowed(config_packages(changed, skip=session.benchmark_dir), session)
+        shadow = None if rebuild else shadowed(packages, session)
     except Exception as e:  # noqa: BLE001 -- a failed probe is logged; timing goes on
         print(f"[{_ts()}] [lsv_measure] WARNING: import probe failed: {e}")
         shadow = None
@@ -511,10 +588,13 @@ def main() -> None:
     if BASE_COPY.is_dir():
         print(f"[{_ts()}] [phase] LSV paired measure: {BASE_COPY} vs {REPO_ROOT}, {args.rounds} rounds")
         try:
-            if os.environ.get("FC_REBUILD_CMD"):
-                print(f"[{_ts()}] [lsv_measure] rebuilding the base copy and the patched tree the same way (log: rebuild_both.log)")
-                rebuild_both_sides(os.environ["FC_REBUILD_CMD"], OUTPUT_DIR / "rebuild_both.log")
-            measure_data = measure_paired(session, changed, args, only)
+            if rebuild:
+                print(f"[{_ts()}] [lsv_measure] rebuilding into isolated paired environments (log: rebuild_both.log)")
+                with paired_builds(session, rebuild, OUTPUT_DIR / "rebuild_both.log", packages) as (sides, origins):
+                    measure_data = measure_paired(sides["patched"], changed, args, only, base_session=sides["base"])
+                    measure_data["build_origins"] = origins
+            else:
+                measure_data = measure_paired(session, changed, args, only)
         except Exception as e:  # noqa: BLE001 -- a crashed measure still writes results with the error
             print(f"[{_ts()}] [lsv_measure] ERROR: paired measure raised: {e}")
             measure_data = {"benchmarks": {}, "selected_count": 0, "total_count": 0, "skipped_count": 0,

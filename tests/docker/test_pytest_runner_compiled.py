@@ -43,16 +43,17 @@ def test_python_change_keeps_the_package_tests_dir(runner, tmp_path: Path) -> No
     assert runner.fallback_tests(["pkg/sub/mod.py"], root) == (["pkg/tests"], "regression-fallback:package-tests")
 
 
-def test_pyx_change_selects_the_nearest_tests_dir(runner, tmp_path: Path) -> None:
+@pytest.mark.parametrize("source", ["core_cy.pyx.in", "defs.pxi.in", "rank.tp", "kernel.rs", "kernel.cuh", "Cargo.toml"])
+def test_native_change_selects_the_nearest_tests_dir(runner, tmp_path: Path, source: str) -> None:
     root = _tree(
         tmp_path,
         "sk/__init__.py",
         "sk/tests/test_top.py",
-        "sk/filters/rank/core_cy.pyx.in",
+        f"sk/filters/rank/{source}",
         "sk/filters/rank/tests/test_rank.py",
         "sk/filters/tests/test_edges.py",
     )
-    assert runner.fallback_tests(["sk/filters/rank/core_cy.pyx.in"], root) == (
+    assert runner.fallback_tests([f"sk/filters/rank/{source}"], root) == (
         ["sk/filters/rank/tests/test_rank.py"],
         "compiled_fallback",
     )
