@@ -94,7 +94,7 @@ def render_task_toml(
     env_lines = "".join(f'{k} = "{v}"\n' for k, v in (verifier_env or {}).items())
     verifier_env_section = f"\n[verifier.env]\n{env_lines}" if env_lines else ""
 
-    return f"""artifacts = ["/fc_submission"]
+    return f"""artifacts = [{{ source = "/fc_submission", required = true }}]
 
 [metadata]
 author_name = "unknown"
@@ -106,8 +106,10 @@ tags = ["optimization", "formulacode", "asv", "benchmarking"]
 [verifier]
 timeout_sec = {timeout_sec}
 environment_mode = "separate"
+forward_convention_artifacts = false
 {verifier_env_section}
 [[verifier.collect]]
+required = true
 timeout_sec = 600
 command = '''
 {collect_command}'''

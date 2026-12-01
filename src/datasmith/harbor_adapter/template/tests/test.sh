@@ -40,8 +40,51 @@ fi
 LOG_DIR="/logs/artifacts"
 REWARD_DIR="/logs/verifier"
 
-# Only /logs/verifier is mounted on the host in separate mode, so the outputs are copied there on every exit.
-trap 'rm -rf "${REWARD_DIR}/artifacts"; cp -a "${LOG_DIR}" "${REWARD_DIR}/artifacts" 2>/dev/null || true' EXIT
+# Publish regular files from verifier scratch to the host-facing verifier directory.
+_fc_publish() {
+  local status=$?
+  trap - EXIT
+  if [ "${FC_STRICT_VERIFIER:-0}" = 1 ]; then
+    pkill -KILL -u fc-verifier-workload 2>/dev/null || true
+  fi
+  if [ -d "${LOG_DIR}" ] && ! python -I - "${LOG_DIR}" "${REWARD_DIR}" <<'PYEOF'
+import os, shutil, stat, sys, tempfile
+from pathlib import Path
+source, output = map(Path, sys.argv[1:])
+def check(path):
+    mode = path.lstat().st_mode
+    if stat.S_ISDIR(mode):
+        for child in path.iterdir():
+            check(child)
+    elif not stat.S_ISREG(mode) or path.stat().st_nlink != 1:
+        raise ValueError("Unsupported verifier artifact: " + path.name)
+check(source)
+with tempfile.TemporaryDirectory(dir=output) as temp:
+    staged = Path(temp) / "artifacts"
+    shutil.copytree(source, staged)
+    destination = output / "artifacts"
+    if destination.exists():
+        shutil.rmtree(destination)
+    os.replace(staged, destination)
+PYEOF
+  then
+    rm -f "${REWARD_DIR}/reward.json" "${REWARD_DIR}/reward.txt"
+    echo "[test] Could not publish verifier evidence" >&2
+    exit 1
+  fi
+  if [ "$status" = 0 ] && [ "${FC_STRICT_VERIFIER:-0}" = 1 ] && [ -f "${REWARD_DIR}/reward.json" ]; then
+    printf '1\n' > "${REWARD_DIR}/evidence-version"
+  fi
+  exit "$status"
+}
+trap _fc_publish EXIT
+
+python -I - "${_fc_oracle_failing}" <<'PYEOF'
+import json, sys
+ids = json.loads(sys.argv[1])
+if not isinstance(ids, list) or any(not isinstance(node, str) for node in ids):
+    raise ValueError("FC_ORACLE_FAILING_TESTS must be a JSON array of pytest node IDs")
+PYEOF
 
 # Commits the starting tree, makes the base copy, runs lsv_init.py and recreates the agent tree from tree.diff.
 AGENT_KEY="${AGENT_KEY}" bash /tests/prepare.sh
@@ -50,7 +93,46 @@ cd /workspace/repo
 
 mkdir -p "${LOG_DIR}" "${LOG_DIR}/.snapshots" "${LOG_DIR}/lsv" "${REWARD_DIR}"
 
+# Keep the coordinator's Python environment and final output separate from patch execution.
+fc_run() {
+  if [ "${FC_STRICT_VERIFIER:-0}" = 1 ]; then
+    runuser --user fc-verifier-workload --preserve-environment -- env \
+      -u SUPABASE_ANON_KEY -u SUPABASE_SERVICE_ROLE_KEY -u FC_START_TREE \
+      HOME=/tmp/fc-verifier-home TMPDIR=/tmp/fc-verifier-home \
+      PATH="/tmp/fc-verifier-python/bin:${PATH}" PYTHONPYCACHEPREFIX=/tmp/fc-verifier-home/pycache "$@"
+  else
+    "$@"
+  fi
+}
+if [ "${FC_STRICT_VERIFIER:-0}" = 1 ]; then
+  id -u fc-verifier-workload >/dev/null 2>&1 || useradd --system fc-verifier-workload
+  chmod 0755 "${REWARD_DIR}" /tests
+  install -d -m 0700 -o fc-verifier-workload /tmp/fc-verifier-home
+  python -m venv --system-site-packages /tmp/fc-verifier-python
+  chown -hR fc-verifier-workload /tmp/fc-verifier-python /workspace/repo "${LOG_DIR}/lsv" "${LOG_DIR}/.snapshots"
+  chmod 1777 "${LOG_DIR}"
+  if [ -d /workspace/.fc_base ]; then
+    chown -hR fc-verifier-workload /workspace/.fc_base
+  fi
+  chmod 1777 /workspace
+  git config --global --add safe.directory /workspace/repo
+  git config --global --add safe.directory /workspace/.fc_base
+fi
+
 source /tests/measure_lock.sh
+
+if [ -f "${LOG_DIR}/agent_tree.txt" ]; then
+  python -I - "${REWARD_DIR}" <<'PYEOF'
+import json, sys
+from pathlib import Path
+out = Path(sys.argv[1])
+(out / "reward.json").write_text(json.dumps({
+    "pytest_ran": False, "snapshot_verify_ran": False, "num_valid_benchmarks": 0,
+}))
+(out / "reward.txt").write_text("0")
+PYEOF
+  exit 0
+fi
 
 test_start=$(date +%s)
 
@@ -86,19 +168,68 @@ echo "[$(ts)] [test] patch: files=${patch_files} +${patch_added}/-${patch_remove
 # Agent edits to benchmarks, ASV config, conftest.py, .github/ and test files are discarded; patch.diff above keeps them.
 # The first five PATTERNS are PROTECTED_PATCH_PATTERNS in fcrl/grading/gates.py (formulacode-verified-rl); the test
 # files are restored so pytest runs the original tests against the agent's code.
-python - "${FC_BASE}" "${FC_INDEX:-}" "${LOG_DIR}/protected_restore.json" <<'PYEOF' || echo "[$(ts)] [test] WARNING: measurement setup restore failed" >&2
-import json, os, re, subprocess, sys
+python -I - "${FC_BASE}" "${FC_INDEX:-}" "${LOG_DIR}/protected_restore.json" <<'PYEOF'
+import configparser, fnmatch, json, os, re, shlex, subprocess, sys
+from pathlib import PurePosixPath
 base, index, out = sys.argv[1:4]
 PATTERNS = (
-    r"(^|/)benchmarks?/",
-    r"(^|/)asv\.conf",
+    r"(^|/)(benchmarks?|asv_bench|asv_benchmarks|astropy-benchmarks|bench)/",
+    r"(^|/)asv\.[^/]+\.json$",
     r"(^|/)\.snapshots/",
     r"(^|/)conftest\.py$",
     r"(^|/)\.github/",
-    r"(^|/)tests?/",
+    r"(^|/)(_?tests?)/",
+    r"(^|/)(pytest\.ini|tox\.ini|setup\.cfg|pyproject\.toml)$",
     r"(^|/)test_[^/]*\.py$",
     r"(^|/)[^/]*_test\.py$",
 )
+def configured_paths():
+    listing = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", "-z", base], text=True)
+    paths = set()
+    for name in listing.split("\0"):
+        config = PurePosixPath(name)
+        asv = fnmatch.fnmatchcase(config.name, "asv.*.json")
+        if not asv and config.name not in {"pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml"}:
+            continue
+        try:
+            data = subprocess.check_output(["git", "show", f"{base}:{name}"], text=True)
+            if asv:
+                entries = [json.loads(data).get("benchmark_dir", "benchmarks")]
+            elif config.name == "pyproject.toml":
+                try:
+                    import tomllib
+                except ImportError:
+                    from pip._vendor import tomli as tomllib
+                entries = tomllib.loads(data).get("tool", {}).get("pytest", {}).get("ini_options", {}).get("testpaths", [])
+                if isinstance(entries, str):
+                    entries = shlex.split(entries)
+            else:
+                ini = configparser.ConfigParser(interpolation=None)
+                ini.read_string(data)
+                entries = shlex.split(next((ini.get(section, "testpaths") for section in ("pytest", "tool:pytest")
+                                            if ini.has_option(section, "testpaths")), ""))
+            for entry in entries:
+                rel = config.parent / entry
+                if entry and not rel.is_absolute() and ".." not in rel.parts and rel.parts:
+                    paths.add(rel.as_posix())
+        except (ValueError, configparser.Error):
+            if asv:
+                # ASV config may contain comments; its chosen directory is also written by prepare.sh.
+                continue
+            raise
+    if os.path.isfile("/workspace/asv.conf.json"):
+        with open("/workspace/asv.conf.json") as stream:
+            benchmark = json.load(stream).get("benchmark_dir", "")
+        if benchmark:
+            absolute = os.path.abspath(benchmark)
+            if absolute.startswith("/workspace/repo/"):
+                paths.add(os.path.relpath(absolute, "/workspace/repo"))
+    return sorted(paths)
+configured = configured_paths()
+def protected(path):
+    return any(re.search(p, path) for p in PATTERNS) or any(
+        path == prefix or path.startswith(prefix + "/") for prefix in configured
+    )
 def changed():
     env = dict(os.environ, GIT_INDEX_FILE=index) if index else None
     if index:
@@ -106,7 +237,7 @@ def changed():
     res = subprocess.run(["git", "diff", "-z", "--no-renames", "--name-status", base], env=env, check=True, capture_output=True, text=True)
     parts = res.stdout.split("\0")
     rows = zip(parts[0::2], parts[1::2])
-    return {path: status for status, path in rows if any(re.search(p, path) for p in PATTERNS)}
+    return {path: status for status, path in rows if protected(path)}
 try:
     # Against the upstream commit an untracked benchmark suite would count as added and be deleted.
     if not os.path.exists("/opt/fc_baseline_sha"):
@@ -121,12 +252,14 @@ try:
             subprocess.run(["git", "checkout", base, "--", path], check=True, capture_output=True)
     if index:
         subprocess.run(["cp", ".git/index", index], check=True)
-    record = {"ran": True, "base": base, "discarded": sorted(found), "remaining": sorted(changed())}
+    record = {"ran": True, "base": base, "discarded": sorted(found), "remaining": sorted(changed()), "configured_paths": configured}
 except Exception as e:
     record = {"ran": False, "error": "%s: %s" % (type(e).__name__, e)}
 with open(out, "w") as f:
     json.dump(record, f)
 print("[test] measurement setup restore: %s" % json.dumps(record))
+if not record["ran"] or record["remaining"]:
+    sys.exit(1)
 PYEOF
 
 # ── Rebuild compiled extensions the patch touched ────────────────────────
@@ -138,7 +271,7 @@ _changed="$(fc_diff --name-only || true)"
 if grep -qE '\.(pyx|pxd|pxi|c|cc|cpp|cxx|h|hh|hpp|f|f90|cu)(\.in|\.src|\.tp)?$|(^|/)(setup\.py|setup\.cfg|pyproject\.toml|meson\.build|CMakeLists\.txt)$' <<< "${_changed}"; then
   FC_REBUILD_CMD="bash /tests/rebuild.sh"
   echo "[$(ts)] [test] Patch touches compiled sources; rebuilding (log: ${LOG_DIR}/rebuild.log)..."
-  if ! ${FC_REBUILD_CMD} > "${LOG_DIR}/rebuild.log" 2>&1; then
+  if ! fc_run ${FC_REBUILD_CMD} > "${LOG_DIR}/rebuild.log" 2>&1; then
     tail -30 "${LOG_DIR}/rebuild.log" >&2
     echo "[$(ts)] [test] FATAL: rebuild after the patch failed; not measuring stale binaries." >&2
     # The base builds with the same commands in the image build, so a failed rebuild is the patch's failure.
@@ -192,7 +325,7 @@ fi
 # ── Snapshot baseline (oracle only) ─────────────────────────────────────
 if [ "${_fc_skip_snapshot}" != 1 ] && [ "${AGENT_KEY}" = "oracle" ] && [ -n "${BENCHMARK_DIR}" ] && command -v snapshot-tool >/dev/null 2>&1; then
   echo "[$(ts)] [test] Recording snapshot baseline (oracle)..."
-  timeout --kill-after=60 "${SNAPSHOT_STEP_TIMEOUT}" snapshot-tool baseline \
+  fc_run timeout --kill-after=60 "${SNAPSHOT_STEP_TIMEOUT}" snapshot-tool baseline \
     --filter "${SNAPSHOT_FILTER}" \
     --snapshot-dir "${SNAPSHOT_DIR}" \
     --timeout "${SNAPSHOT_TIMEOUT}" \
@@ -215,7 +348,7 @@ if [ "${_fc_skip_snapshot}" != 1 ] && [ "${AGENT_KEY}" != "oracle" ] && [ -n "${
    [ -f "${SNAPSHOT_DIR}/baseline.json" ] && command -v snapshot-tool >/dev/null 2>&1; then
   echo "[$(ts)] [test] Running snapshot verification..."
   fc_snapshot_verify() {
-    timeout --kill-after=60 "${SNAPSHOT_STEP_TIMEOUT}" snapshot-tool verify \
+    fc_run timeout --kill-after=60 "${SNAPSHOT_STEP_TIMEOUT}" snapshot-tool verify \
       --filter "${SNAPSHOT_FILTER}" \
       --snapshot-dir "${SNAPSHOT_DIR}" \
       --summary "$1" \
@@ -232,11 +365,11 @@ if [ "${_fc_skip_snapshot}" != 1 ] && [ "${AGENT_KEY}" != "oracle" ] && [ -n "${
     _snap_head="$(git rev-parse HEAD)"
     git reset -q --soft "${FC_BASE}" 2>/dev/null || true
     if git stash push -q -m fc-snapshot-base 2>/dev/null && git stash list | grep -q fc-snapshot-base; then
-      if [ -z "${FC_REBUILD_CMD}" ] || ${FC_REBUILD_CMD} >> "${LOG_DIR}/rebuild.log" 2>&1; then
+      if [ -z "${FC_REBUILD_CMD}" ] || fc_run ${FC_REBUILD_CMD} >> "${LOG_DIR}/rebuild.log" 2>&1; then
         if fc_snapshot_verify "${LOG_DIR}/.snapshot_base_summary.json"; then _snap_base_rc=0; else _snap_base_rc=$?; fi
       fi
       git stash pop -q --index 2>/dev/null || git stash pop -q 2>/dev/null || true
-      if [ -n "${FC_REBUILD_CMD}" ]; then ${FC_REBUILD_CMD} >> "${LOG_DIR}/rebuild.log" 2>&1 || true; fi
+      if [ -n "${FC_REBUILD_CMD}" ]; then fc_run ${FC_REBUILD_CMD} >> "${LOG_DIR}/rebuild.log" 2>&1 || true; fi
     fi
     git reset -q --soft "${_snap_head}" 2>/dev/null || true
   fi
@@ -261,13 +394,13 @@ else
 echo "[$(ts)] [test] Running pytest..."
 # A hung test (e.g. a stuck plot-export browser) would hold its gate slot until the verifier limit; timeout ends its process group.
 # --staged --untracked: the changed files are the whole agent tree against the starting commit, new files included.
-if timeout --kill-after=60 "${FC_PYTEST_TIMEOUT:-1800}" python /tests/pytest_runner.py --base "${FC_BASE}" --staged --untracked --extra-args "-p jinja_patch_plugin_pandas"; then _py_rc=0; else _py_rc=$?; fi
+if fc_run timeout --kill-after=60 "${FC_PYTEST_TIMEOUT:-1800}" python /tests/pytest_runner.py --base "${FC_BASE}" --staged --untracked --extra-args "-p jinja_patch_plugin_pandas"; then _py_rc=0; else _py_rc=$?; fi
 _py_base_rc=""
 if [ "${_py_rc}" = 124 ] || [ "${_py_rc}" = 137 ]; then
   echo "[$(ts)] [test] pytest timed out after ${FC_PYTEST_TIMEOUT:-1800}s; running the same tests at base with the same limit" >&2
   git stash list 2>/dev/null | grep -q fc-regression && { git stash pop --index >/dev/null 2>&1 || git stash pop >/dev/null 2>&1 || true; }
   if [ -s "${LOG_DIR}/pytest_selected.json" ]; then
-    if timeout --kill-after=60 "${FC_PYTEST_TIMEOUT:-1800}" python /tests/pytest_runner.py --base "${FC_BASE}" --base-only "${LOG_DIR}/pytest_selected.json"; then _py_base_rc=0; else _py_base_rc=$?; fi
+    if fc_run timeout --kill-after=60 "${FC_PYTEST_TIMEOUT:-1800}" python /tests/pytest_runner.py --base "${FC_BASE}" --base-only "${LOG_DIR}/pytest_selected.json" --extra-args "-p jinja_patch_plugin_pandas"; then _py_base_rc=0; else _py_base_rc=$?; fi
     git stash list 2>/dev/null | grep -q fc-regression && { git stash pop --index >/dev/null 2>&1 || git stash pop >/dev/null 2>&1 || true; }
   fi
 fi
@@ -296,7 +429,7 @@ if [ "${_fc_skip_lsv}" != 1 ]; then
   if git stash list 2>/dev/null | grep -q fc-regression; then
     echo "[$(ts)] [test] restoring the agent's edits left stashed by the pytest runner" >&2
     git stash pop --index >/dev/null 2>&1 || git stash pop >/dev/null 2>&1 || true
-    if [ -n "${FC_REBUILD_CMD}" ]; then ${FC_REBUILD_CMD} >> "${LOG_DIR}/rebuild.log" 2>&1 || true; fi
+    if [ -n "${FC_REBUILD_CMD}" ]; then fc_run ${FC_REBUILD_CMD} >> "${LOG_DIR}/rebuild.log" 2>&1 || true; fi
   fi
   if [ "$(fc_tree_sum)" != "${_fc_tree_before}" ] || grep -q "patched rebuild after stash pop failed" "${LOG_DIR}/test_results.json" 2>/dev/null; then
     _fc_timing_skipped="tree_not_restored" _fc_timing_error="tree_not_restored"
@@ -309,7 +442,7 @@ if [ "${_fc_skip_lsv}" != 1 ]; then
   fi
   if [ -z "${_fc_timing_skipped}" ] && [ "${_fc_short_circuit}" != 0 ] && [ "${AGENT_KEY}" != oracle ] \
      && [ "${_fc_skip_pytest}" != 1 ] && [ "${_fc_skip_snapshot}" != 1 ]; then
-    _fc_timing_skipped="$(python /tests/timing_decision.py "${LOG_DIR}" "${patch_files}" "${OWNER}" "${_fc_oracle_failing}" "${_fc_skip_libs}" || true)"
+    _fc_timing_skipped="$(python /tests/timing_decision.py "${LOG_DIR}" "${patch_files}" "${REPO,,}" "${_fc_oracle_failing}" "${_fc_skip_libs}" || true)"
   fi
 fi
 
@@ -325,7 +458,7 @@ elif [ -n "${_fc_timing_skipped}" ]; then
 else
   echo "[$(ts)] [test] Running LSV measure..."
   mg_acquire measure
-  if python /tests/lsv_measure.py --base-commit "${FC_BASE}"{% if rounds is not none %} --rounds {{ rounds }}{% endif %}; then _mg_rc=0; else _mg_rc=$?; fi
+  if fc_run python /tests/lsv_measure.py --base-commit "${FC_BASE}"{% if rounds is not none %} --rounds {{ rounds }}{% endif %}; then _mg_rc=0; else _mg_rc=$?; fi
   mg_release
   if [ "${_mg_rc:-0}" -ne 0 ]; then exit "${_mg_rc}"; fi
 fi
@@ -342,7 +475,7 @@ if [ "${_fc_skip_lsv}" != 1 ] && [ -z "${_fc_timing_skipped}" ] && [ -f /tests/c
     mg_acquire confirm
     # The first pass already rebuilt both trees. A failed confirmation keeps the first pass's results.
     _confirm_args=(--only "${_lsv_out}/confirm_set.json" --rounds "${_confirm_rounds}" --out lsv_measure_confirm.json)
-    FC_REBUILD_CMD="" python /tests/lsv_measure.py --base-commit "${FC_BASE}" "${_confirm_args[@]}" || echo "[$(ts)] [test] WARNING: LSV confirmation pass failed" >&2
+    FC_REBUILD_CMD="" fc_run python /tests/lsv_measure.py --base-commit "${FC_BASE}" "${_confirm_args[@]}" || echo "[$(ts)] [test] WARNING: LSV confirmation pass failed" >&2
     mg_release
   fi
 fi

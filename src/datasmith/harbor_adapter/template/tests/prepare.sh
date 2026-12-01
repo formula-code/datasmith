@@ -151,12 +151,22 @@ SETUP_PHASE="base_digest"
 source /tests/base_digest.sh
 if [ -d /workspace/.fc_base ]; then fc_base_digest > /opt/fc_base_digest; fi
 SETUP_PHASE="agent_tree"
+_start="$(git rev-parse "$(cat /opt/fc_baseline_sha)^{tree}")"
+_base="$(cat /fc_submission/base.txt 2>/dev/null || echo {{ base_commit }})"
+if [ "${FC_STRICT_VERIFIER:-0}" = 1 ]; then
+  if [[ ! -f /fc_submission/base.txt || ! -f /fc_submission/tree.diff ||
+        -z "${FC_START_TREE:-}" || "$_base" != "$FC_START_TREE" || "$_base" != "$_start" ]]; then
+    echo "[prepare] Submission baseline does not match both trusted starting trees." >&2
+    exit 1
+  fi
+fi
+
 # The agent's tree is the base commit plus tree.diff; ignored files (the build) stay as the image has them.
 # A missing or broken tree.diff leaves the starting tree, so the trial has no patch (no_patch).
 # Symlinks, *.pth, site/usercustomize.py and package metadata (entry points) run code outside the patched sources.
 _refused="$( { git apply --summary /fc_submission/tree.diff 2>/dev/null | grep -E ' 120000( |$)' || true; \
   git apply --numstat -z /fc_submission/tree.diff 2>/dev/null | tr '\0' '\n' | sed -E 's/^[0-9-]+\t[0-9-]+\t//' \
-    | grep -E '(^|/)(site|user)customize\.py$|\.pth$|\.(dist|egg)-info/' || true; } )"
+    | grep -Ei '(^|/)(site|user)customize\.py$|\.pth$|\.(dist|egg)-info/|\.(so([.][0-9]+)*|pyd|dll|dylib|exe|whl)$' || true; } )"
 if [ -n "${_refused}" ]; then
   echo "[$(ts)] [prepare] tree.diff refused: ${_refused}" >&2
   echo tree_diff_refused > /logs/artifacts/agent_tree.txt
@@ -164,13 +174,39 @@ if [ -n "${_refused}" ]; then
 elif [ -s /fc_submission/tree.diff ]; then
   # The diff is against the agent's starting tree (equal to fc-baseline's tree when both containers staged the same image)
   # or against the base commit.
-  _base="$(cat /fc_submission/base.txt 2>/dev/null || echo {{ base_commit }})"
-  _start="$(git rev-parse "$(cat /opt/fc_baseline_sha)^{tree}")"
-  [ "${_base}" = "${_start}" ] && _base="$(cat /opt/fc_baseline_sha)"
+  if [ "${FC_STRICT_VERIFIER:-0}" = 1 ] || [ "${_base}" = "${_start}" ]; then
+    _base="$(cat /opt/fc_baseline_sha)"
+  fi
   if ! git read-tree -u --reset "${_base}" 2>/dev/null || ! git apply --binary --whitespace=nowarn /fc_submission/tree.diff; then
     echo "[$(ts)] [prepare] tree.diff does not apply; using the starting tree." >&2
     echo tree_diff_failed > /logs/artifacts/agent_tree.txt
     git read-tree -u --reset "$(cat /opt/fc_baseline_sha)"
+  fi
+  if [ "${FC_STRICT_VERIFIER:-0}" = 1 ] && [ ! -e /logs/artifacts/agent_tree.txt ]; then
+    if ! python -I - "$(cat /opt/fc_baseline_sha)" <<'PYEOF'
+import subprocess, sys
+from pathlib import Path
+
+base = sys.argv[1]
+marked = [
+    subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", base]),
+    subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard", "-z"]),
+]
+for raw in set(b"".join(marked).split(b"\0")) - {b""}:
+    path = Path(raw.decode(errors="surrogateescape"))
+    if path.is_symlink():
+        sys.exit(1)
+    if path.is_file():
+        with path.open("rb") as stream:
+            prefix = stream.read(4)
+        if prefix.startswith((b"\x7fELF", b"MZ")) or prefix in {
+            bytes.fromhex(x) for x in ("feedface", "feedfacf", "cefaedfe", "cffaedfe")
+        }:
+            sys.exit(1)
+PYEOF
+    then
+      echo tree_diff_refused > /logs/artifacts/agent_tree.txt
+    fi
   fi
   # The index matches fc-baseline again, as when the agent edited on top of it in one container.
   git read-tree "$(cat /opt/fc_baseline_sha)"

@@ -44,4 +44,4 @@ python /tests/write_asv_conf.py || echo "[$(ts)] [setup] WARN: could not write /
 {% include "shared/stage_tree.sh" %}
 {% endfilter %}
   git write-tree > /opt/fc_start_tree
-) || echo "[$(ts)] [setup] WARN: starting tree not recorded; the diff is taken against the base commit." >&2
+)

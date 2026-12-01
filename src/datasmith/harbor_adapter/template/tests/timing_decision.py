@@ -14,7 +14,7 @@ def pytest_regressed(test_results, oracle_failing=()):
 
 
 def snapshot_regressed(log_dir, owner, skip_libs):
-    if owner in skip_libs:
+    if owner.casefold() in {lib.strip().casefold() for lib in skip_libs}:
         return False
     compared = regressions = 0
     for p in Path(log_dir).glob("summary_*.json"):

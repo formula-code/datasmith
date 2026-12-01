@@ -712,6 +712,25 @@ def run_pytest_and_collect(test_paths, extra_args=None, cwd=None, stream=None):
         sys.path.insert(0, repo_dir)
 
     args = unique_paths + list(extra_args)
+    plugins = [plugin]
+    pandas_flag = "-p=jinja_patch_plugin_pandas"
+    pandas_arg = next((i for i in range(len(args) - 1)
+                      if args[i:i + 2] == ["-p", "jinja_patch_plugin_pandas"]), None)
+    if pandas_flag in args or pandas_arg is not None:
+        from importlib.util import module_from_spec, spec_from_file_location
+
+        spec = spec_from_file_location(
+            "fc_verifier_pandas_plugin", Path(__file__).with_name("jinja_patch_plugin_pandas.py")
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError("Could not load the verifier pandas plugin")
+        pandas_plugin = module_from_spec(spec)
+        spec.loader.exec_module(pandas_plugin)
+        plugins.append(pandas_plugin)
+        if pandas_arg is not None:
+            del args[pandas_arg:pandas_arg + 2]
+        if pandas_flag in args:
+            args.remove(pandas_flag)
     # Both runs read the base commit's pytest configuration; the agent's config files are never read.
     if os.environ.get("FC_PYTEST_CONFIG") and "-c" not in args:
         args = ["-c", os.environ["FC_PYTEST_CONFIG"], "--rootdir", repo_dir] + args
@@ -722,7 +741,7 @@ def run_pytest_and_collect(test_paths, extra_args=None, cwd=None, stream=None):
     if not any(a == "--basetemp" or a.startswith("--basetemp=") for a in args):
         import tempfile as _tempfile
         args.append("--basetemp=" + _tempfile.mkdtemp(prefix="fc-pytest-", dir="/tmp" if os.path.isdir("/tmp") else None))
-    exit_code = pytest.main(args=args, plugins=[plugin])
+    exit_code = pytest.main(args=args, plugins=plugins)
     plugin.results["exit_code"] = int(exit_code)
     plugin.results["selected_paths"] = unique_paths
     return plugin.results
