@@ -919,7 +919,7 @@ docs = [
 requires-dist = [
     { name = "dspy", specifier = ">=2.6.27" },
     { name = "gitpython" },
-    { name = "harbor", git = "https://github.com/formula-code/harbor.git?rev=e7d19622d60c477193a3904d3c6c60f95cf763c3" },
+    { name = "harbor", git = "https://github.com/formula-code/harbor.git?rev=c3ba18b2acc548a45afa7c758d72a94bd1809618" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "huggingface-hub", specifier = ">=0.20" },
     { name = "jinja2", specifier = ">=3.1.6" },
@@ -1193,7 +1193,7 @@ wheels = [
 [[package]]
 name = "harbor"
 version = "0.24.0"
-source = { git = "https://github.com/formula-code/harbor.git?rev=e7d19622d60c477193a3904d3c6c60f95cf763c3#e7d19622d60c477193a3904d3c6c60f95cf763c3" }
+source = { git = "https://github.com/formula-code/harbor.git?rev=c3ba18b2acc548a45afa7c758d72a94bd1809618#c3ba18b2acc548a45afa7c758d72a94bd1809618" }
 dependencies = [
     { name = "dirhash" },
     { name = "fastapi" },
