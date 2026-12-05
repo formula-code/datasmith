@@ -48,6 +48,7 @@ def _run(
     env: dict[str, str] | None = None,
     base: str | None = None,
     snapshot_cmd: str | None = None,
+    lsv_cmd: str | None = None,
 ) -> tuple[list[str], Path]:
     repo, log = _repo(tmp_path), tmp_path / "logs"
     log.mkdir()
@@ -78,19 +79,20 @@ def _run(
     summary = f"echo '{json.dumps(snapshot)}' > {log}/summary_{agent}.json" if snapshot else ":"
     script = f"""micromamba() {{ :; }}
 {head}
-LOG_DIR={log} OWNER={owner} AGENT_KEY={agent} BENCHMARK_DIR={tmp_path} SUPABASE_URL= FC_REBUILD_CMD=
+LOG_DIR={log} OWNER={owner} REPO={owner} AGENT_KEY={agent} BENCHMARK_DIR={tmp_path} SUPABASE_URL= FC_REBUILD_CMD=
 FC_BASE=$(git rev-parse HEAD)
 patch_files={patch_files}
 ts() {{ echo T; }}
 mg_acquire() {{ echo "acquire $1" >> {calls}; }}
 mg_release() {{ :; }}
+fc_run() {{ "$@"; }}
 snapshot-tool() {{ echo "snapshot $1" >> {calls}; {summary}; {snapshot_cmd or ":"}; }}
 timeout() {{ shift 2; "$@"; }}
 python() {{
   case "$1" in
     */timing_decision.py) command python3 "$@";;
     */pytest_runner.py) echo pytest >> {calls}; echo '{json.dumps(results)}' > {log}/test_results.json; {runner or ":"};;
-    */lsv_measure.py) echo lsv_measure >> {calls};;
+    */lsv_measure.py) echo lsv_measure >> {calls}; {lsv_cmd or ":"};;
     *) command python3 "$@";;
   esac
 }}
@@ -258,3 +260,9 @@ def test_parser_records_why_the_timing_was_skipped(tmp_path: Path, monkeypatch: 
     assert reward["lsv_skipped"] == "pytest_regression" and reward["lsv_error"] is None
     reward = _parser(tmp_path / "b", monkeypatch, {"lsv_skipped": "base_changed", "error": "base_changed"})
     assert reward["lsv_error"] == "base_changed"
+
+
+def test_lsv_runner_error_releases_the_gate_and_reaches_the_verdict(tmp_path):
+    calls, log = _run(tmp_path, lsv_cmd="return 9")
+    assert calls.count("lsv_measure") == 1
+    assert _skipped(log) == {"lsv_skipped": "lsv_runner_failed", "error": "lsv_runner_failed", "runner_exit_code": 9}

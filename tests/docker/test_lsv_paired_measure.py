@@ -2,7 +2,11 @@
 
 import importlib.util
 import math
+import shutil
+import sys
+import sysconfig
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -61,16 +65,56 @@ def test_error_on_base_side_leaves_repo_patched(m):
     assert not m.PARKED.exists()
 
 
-def test_rebuild_builds_base_then_patched_at_the_repo_path(m, tmp_path):
-    m.rebuild_both_sides("cat side >> " + str(tmp_path / "order") + "; echo built >> build", tmp_path / "rebuild.log")
-    assert (tmp_path / "order").read_text() == "basepatched"
-    assert (m.REPO_ROOT / "build").read_text() == "built\n" and (m.BASE_COPY / "build").read_text() == "built\n"
-    assert _side(m) == "patched"
+def test_paired_rebuilds_use_their_own_native_artifacts(m, tmp_path):
+    if not shutil.which("cc") or not Path(sysconfig.get_paths()["include"], "Python.h").is_file():
+        pytest.skip("requires a C compiler and Python headers")
+    source = tmp_path / "paired_ext.c"
+    source.write_text("""
+#include <Python.h>
+static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, "paired_ext", NULL, -1, NULL};
+PyMODINIT_FUNC PyInit_paired_ext(void) {
+    PyObject *result = PyModule_Create(&module);
+    PyModule_AddStringConstant(result, "side", SIDE);
+    return result;
+}
+""")
+    script = tmp_path / "build.py"
+    script.write_text("""
+from pathlib import Path
+import subprocess
+import sys
+import sysconfig
+
+side = Path("side").read_text()
+output = Path(sysconfig.get_path("purelib"), "paired_ext" + sysconfig.get_config_var("EXT_SUFFIX"))
+subprocess.run(["cc", "-shared", "-fPIC", "-I", sysconfig.get_paths()["include"],
+                '-DSIDE="' + side + '"', sys.argv[1], "-o", output], check=True)
+""")
+    seen = []
+
+    def run(side, sides):
+        actual = m.subprocess.check_output(
+            [sides[side]._python, "-c", "import paired_ext; print(paired_ext.side)"], text=True, cwd="/"
+        ).strip()
+        assert actual == _side(m)
+        seen.append(actual)
+        return {}
+
+    session = SimpleNamespace(_python=sys.executable)
+    cmd = f'python "{script}" "{source}"'
+    with m.paired_builds(session, cmd, tmp_path / "rebuild.log", ["paired_ext"]) as (sides, origins):
+        native = [origins[side]["modules"]["paired_ext"][0] for side in ("base", "patched")]
+        assert len({entry["sha256"] for entry in native}) == 2
+        assert len({Path(entry["path"]).parent for entry in native}) == 2
+        m.run_paired(lambda: run("patched", sides), 2, run_base=lambda: run("base", sides))
+    assert seen == ["base", "patched", "patched", "base"]
+    assert _side(m) == "patched" and (m.BASE_COPY / "side").read_text() == "base"
 
 
 def test_failed_base_rebuild_leaves_repo_patched(m, tmp_path):
     with pytest.raises(m.subprocess.CalledProcessError):
-        m.rebuild_both_sides('[ "$(cat side)" = patched ]', tmp_path / "rebuild.log")
+        with m.paired_builds(SimpleNamespace(), '[ "$(cat side)" = patched ]', tmp_path / "rebuild.log", ["paired_ext"]):
+            pytest.fail("build should fail before measurement")
     assert _side(m) == "patched" and (m.BASE_COPY / "side").read_text() == "base"
     assert not m.PARKED.exists()
 

@@ -71,6 +71,7 @@ SUPABASE_ANON_KEY=k
 ts() {{ echo T; }}
 mg_acquire() {{ echo "acquire $1" >> {calls}; }}
 mg_release() {{ echo release >> {calls}; }}
+fc_run() {{ "$@"; }}
 snapshot-tool() {{ echo "snapshot $1" >> {calls}; }}
 python() {{ echo "python $1" >> {calls}; }}
 timeout() {{ shift 2; "$@"; }}
@@ -179,7 +180,7 @@ def _parser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: dict[str, ob
 
 
 _PASSING_TESTS = {"results": {"exit_code": 0, "summary": {"passed": 3, "failed": 0, "error": 0}}}
-_PASSING_SNAPSHOTS = {"passed": True}
+_PASSING_SNAPSHOTS = {"passed": True, "pass-to-pass": 3}
 
 
 def test_parser_unchanged_when_nothing_is_skipped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -229,6 +230,7 @@ _fc_timing_skipped=
 ts() {{ echo T; }}
 mg_acquire() {{ echo "acquire $1" >> {calls}; }}
 mg_release() {{ echo release >> {calls}; }}
+fc_run() {{ "$@"; }}
 python() {{ if [ "$1" = -c ]; then echo 3; else echo "python $1" >> {calls}; fi; }}
 {steps.replace("/tests/confirm.json", str(tmp_path / "confirm.json"))}
 echo REACHED_SNAPSHOTS

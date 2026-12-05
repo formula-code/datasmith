@@ -51,6 +51,7 @@ TEST_HELPERS = (
     "pytest_runner.py",
     "jinja_patch_plugin_pandas.py",
     "rebuild.sh",
+    "build_inputs.py",
     "project_imports.py",
     "measure_lock.sh",
     "timing_decision.py",

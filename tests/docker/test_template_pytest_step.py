@@ -6,6 +6,7 @@ reward file was written, and all six trials were discarded although their timing
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from pathlib import Path
@@ -22,8 +23,9 @@ def _pytest_block() -> str:
     return re.sub(r"\{\{[^}]*\}\}", "BASE", block)
 
 
-def _run(tmp_path: Path, runner: str) -> subprocess.CompletedProcess:
-    (tmp_path / "test_results.json").write_text("{}")
+def _run(tmp_path: Path, runner: str, *, mapped: bool = True) -> subprocess.CompletedProcess:
+    if mapped:
+        (tmp_path / "test_results.json").write_text("{}")
     script = f"""set -euo pipefail
 LOG_DIR={tmp_path}
 FC_BASE=BASE
@@ -31,7 +33,8 @@ _fc_skip_pytest=
 _tests_lease=1
 ts() {{ date +%s; }}
 mg_release() {{ :; }}
-python() {{ {runner}; }}
+fc_run() {{ "$@"; }}
+python() {{ if [ "$1" = - ]; then command python3 "$@"; else {runner}; fi; }}
 timeout() {{ shift 2; "$@"; }}
 {_pytest_block()}
 echo REACHED_REWARD
@@ -42,8 +45,17 @@ echo REACHED_REWARD
 def test_killed_runner_still_reaches_reward(tmp_path: Path) -> None:
     out = _run(tmp_path, "return 137")
     assert "REACHED_REWARD" in out.stdout, out.stderr
-    assert "continuing without test results" in out.stderr
-    assert not (tmp_path / "test_results.json").exists()
+    assert "keeping any completed results" in out.stderr
+    assert (tmp_path / "test_results.json").exists()
+    status = json.loads((tmp_path / "pytest_status.json").read_text())
+    assert status["wide_timed_out"] and not status["timed_out"]
+
+
+def test_killed_runner_without_mapped_results_is_inconclusive(tmp_path: Path) -> None:
+    out = _run(tmp_path, "return 124", mapped=False)
+    assert "REACHED_REWARD" in out.stdout, out.stderr
+    status = json.loads((tmp_path / "pytest_status.json").read_text())
+    assert status["timed_out"] and not status["wide_timed_out"] and status["inconclusive"]
 
 
 def test_passing_runner_keeps_results(tmp_path: Path) -> None:

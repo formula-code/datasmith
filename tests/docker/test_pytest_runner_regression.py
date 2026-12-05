@@ -95,6 +95,7 @@ def test_no_base_results_is_not_ran(runner, repo: Path, monkeypatch) -> None:
 def test_base_side_imports_plugins_next_to_the_runner(runner, repo: Path, tmp_path_factory) -> None:
     tests_dir = tmp_path_factory.mktemp("tests")
     (tests_dir / "pytest_runner.py").write_text(_RUNNER.read_text())
+    (tests_dir / "build_inputs.py").write_text(_RUNNER.with_name("build_inputs.py").read_text())
     (tests_dir / "fc_plugin.py").write_text("")
     spec = importlib.util.spec_from_file_location("_fc_copied_runner", tests_dir / "pytest_runner.py")
     copied = importlib.util.module_from_spec(spec)
@@ -127,6 +128,7 @@ def test_repo_package_wins_over_a_copy_in_site_packages(tmp_path_factory) -> Non
         f"import pkg\n\ndef test_x():\n    assert pkg.__file__.startswith({str(repo)!r})\n"
     )
     (tests_dir / "pytest_runner.py").write_text(_RUNNER.read_text())
+    (tests_dir / "build_inputs.py").write_text(_RUNNER.with_name("build_inputs.py").read_text())
     (tests_dir / "fc_plugin.py").write_text("import pkg  # noqa: F401\n")
     script = (
         f"import sys, json, importlib.util; sys.path[0] = {str(tests_dir)!r}; "

@@ -12,6 +12,7 @@ import sys
 import time
 from glob import glob
 from pathlib import Path
+from runpy import run_path
 
 # --------------------------- Utilities ---------------------------
 
@@ -213,8 +214,10 @@ def discover_test_files_from_changed(changed_files, repo_root):
 
 
 _TEST_DIRS = ("tests", "test", "_tests")
-_COMPILED_SOURCE = re.compile(r"\.(pyx|pxd|pxi|c|cc|cpp|cxx|h|hh|hpp|f|f90|cu)(\.in|\.src|\.tp)?$")
-_BUILD_FILE = re.compile(r"(^|/)(setup\.py|setup\.cfg|pyproject\.toml|meson\.build|CMakeLists\.txt)$")
+# The rendered helper lives alongside the runner, including when loaded by file.
+_build_inputs = run_path(str(Path(__file__).with_name("build_inputs.py")))
+_is_compiled_source = _build_inputs["is_compiled_source"]
+_requires_rebuild = _build_inputs["requires_rebuild"]
 _GENERIC_TOKENS = {"src", "template", "templates", "cy", "impl", "test", "tests", "lib", "core"}
 
 
@@ -252,7 +255,7 @@ def _tokens(path):
 
 def compiled_tests_fallback(changed_files, repo_root, max_files=12):
     """Test files of the packages that build the changed compiled sources, best name matches first."""
-    compiled = [p for p in changed_files if _COMPILED_SOURCE.search(p) or _BUILD_FILE.search(p)]
+    compiled = [p for p in changed_files if _requires_rebuild(p)]
     dirs = {}
     for path in compiled:
         found = _nearest_tests_dir(path, repo_root)
@@ -322,7 +325,7 @@ class _BaseRebuildFailed(Exception):
     pass
 
 
-def run_base_and_diff(selected_tests, extra_args, repo_root, agent_results, base_ref=None, full_agent_run=True):
+def run_base_and_diff(selected_tests, extra_args, repo_root, agent_results, base_ref=None, full_agent_run=True, deadline=None):
     """Stash the agent's edits, rerun the same tests at base, restore; flag base-pass -> agent-fail."""
     import sys as _sys
     import tempfile as _tempfile
@@ -343,6 +346,7 @@ def run_base_and_diff(selected_tests, extra_args, repo_root, agent_results, base
     base_args = " ".join([extra_args or ""] + ["--ignore=" + shlex.quote(f) for f in new_tests]).strip()
     base_oc = {}
     base_error = None
+    base_timed_out = False
     # test.sh sets this when the patch touches compiled sources; base must not import the patched .so.
     rebuild = os.environ.get("FC_REBUILD_CMD")
     if stashed:
@@ -367,7 +371,15 @@ def run_base_and_diff(selected_tests, extra_args, repo_root, agent_results, base
             _old_pyc = os.environ.get("PYTHONPYCACHEPREFIX")
             os.environ["PYTHONPYCACHEPREFIX"] = _tempfile.mkdtemp(prefix="fcbase_pyc_")
             try:
-                base_code, _, base_err = _run([_sys.executable, "-c", script], cwd=repo_root)
+                if deadline is None:
+                    base_code, _, base_err = _run([_sys.executable, "-c", script], cwd=repo_root)
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired("base pytest", 0)
+                    result = subprocess.run([_sys.executable, "-c", script], cwd=repo_root, capture_output=True,
+                                            text=True, timeout=remaining)
+                    base_code, base_err = result.returncode, result.stderr
             finally:
                 if _old_pyc is None:
                     os.environ.pop("PYTHONPYCACHEPREFIX", None)
@@ -386,6 +398,11 @@ def run_base_and_diff(selected_tests, extra_args, repo_root, agent_results, base
             if not base_oc:
                 base_error = "base run produced no results (rc=%s): %s" % (
                     base_code, (base_err or "").strip()[-400:])
+        except subprocess.TimeoutExpired:
+            base_timed_out = True
+            base_error = "base pytest exceeded the remaining wide-check budget"
+            if os.path.exists(tf):
+                os.remove(tf)
         except _BaseRebuildFailed as e:
             base_error = "base rebuild failed: %s" % e
         finally:
@@ -418,6 +435,8 @@ def run_base_and_diff(selected_tests, extra_args, repo_root, agent_results, base
         "regressed": regressed,
         "n_regressed": len(regressed),
     }
+    if base_timed_out:
+        out["base_timed_out"] = True
     if base_error:
         out["base_error"] = base_error
     return out
@@ -473,7 +492,7 @@ def run_wide_check(changed_files, ran_ids, extra_args, repo_root, budget, base_r
     failures run at base. (rich#3546: a rich/text.py change broke tests/test_card.py, which no name maps to.)"""
     dirs = []
     for path in changed_files:
-        if is_test_file(path) or not (python_file(path) or _COMPILED_SOURCE.search(path)):
+        if is_test_file(path) or not (python_file(path) or _is_compiled_source(path)):
             continue
         found = _nearest_tests_dir(path, repo_root)
         if found and found not in dirs:
@@ -483,8 +502,9 @@ def run_wide_check(changed_files, ran_ids, extra_args, repo_root, budget, base_r
     if not dirs or budget < 60:
         out["reason"] = "no tests folder" if not dirs else "no time left"
         return out
-    t0 = time.time()
-    first, rootdir, timed_out, tail = _agent_run_limited(dirs, extra_args, repo_root, budget)
+    t0 = time.monotonic()
+    deadline = t0 + budget
+    first, rootdir, timed_out, tail = _agent_run_limited(dirs, extra_args, repo_root, budget / 2)
     out.update(timed_out=timed_out, n_agent_tests=len(first))
     if not first:
         out["output_tail"] = tail
@@ -492,21 +512,26 @@ def run_wide_check(changed_files, ran_ids, extra_args, repo_root, budget, base_r
     def path_of(nodeid):
         return os.path.relpath(os.path.join(rootdir, nodeid.split("::")[0]), repo_root).replace("\\", "/")
 
-    failing = sorted(n for n, o in first.items() if o in ("failed", "error") and n not in ran_ids)
+    adverse = ("failed", "error", "skipped")
+    failing = sorted(n for n, o in first.items() if o in adverse and n not in ran_ids)
     files = sorted({path_of(n) for n in failing})[:WIDE_MAX_FILES]
     failing = [n for n in failing if path_of(n) in files]
-    if failing:
-        again, _, _, _ = _agent_run_limited(files, extra_args, repo_root, (budget - (time.time() - t0)) / 2)
-        failing = [n for n in failing if again.get(n) in ("failed", "error")]
-        files = sorted({path_of(n) for n in failing})
-    out["n_agent_failing"] = len(failing)
-    if failing:
-        agent = {"tests": [{"nodeid": n, "when": "call", "outcome": "failed"} for n in failing]}
-        base = run_base_and_diff(files, extra_args, repo_root, agent, base_ref=base_ref, full_agent_run=False)
+    confirmed = {}
+    remaining = deadline - time.monotonic()
+    if failing and remaining >= 2:
+        again, _, confirm_timeout, _ = _agent_run_limited(files, extra_args, repo_root, remaining / 2)
+        out["confirmation_timed_out"] = confirm_timeout
+        confirmed = {n: again[n] for n in failing if again.get(n) in adverse}
+    out["n_agent_failing"] = len(confirmed)
+    if confirmed:
+        files = sorted({path_of(n) for n in confirmed})
+        agent = {"tests": [{"nodeid": n, "when": "call", "outcome": outcome} for n, outcome in confirmed.items()]}
+        base = run_base_and_diff(files, extra_args, repo_root, agent, base_ref=base_ref, full_agent_run=False,
+                                 deadline=deadline)
         out["base"] = {k: v for k, v in base.items() if k != "regressed"}
         out["regressed"] = base["regressed"]
-    out["ran"] = bool(first)
-    out["duration_s"] = round(time.time() - t0, 1)
+    out["ran"] = bool(first) and (not timed_out or bool(out.get("base", {}).get("ran")))
+    out["duration_s"] = round(time.monotonic() - t0, 1)
     return out
 
 
@@ -564,7 +589,7 @@ class _ResultsPlugin(object):
 
         if report.when == "setup" and report.failed:
             outcome = "error"
-        elif report.when == "call":
+        elif report.when == "call" or (report.when == "setup" and report.skipped):
             outcome = report.outcome
         elif report.when == "teardown" and report.failed:
             outcome = "error"
@@ -712,6 +737,25 @@ def run_pytest_and_collect(test_paths, extra_args=None, cwd=None, stream=None):
         sys.path.insert(0, repo_dir)
 
     args = unique_paths + list(extra_args)
+    plugins = [plugin]
+    pandas_flag = "-p=jinja_patch_plugin_pandas"
+    pandas_arg = next((i for i in range(len(args) - 1)
+                      if args[i:i + 2] == ["-p", "jinja_patch_plugin_pandas"]), None)
+    if pandas_flag in args or pandas_arg is not None:
+        from importlib.util import module_from_spec, spec_from_file_location
+
+        spec = spec_from_file_location(
+            "fc_verifier_pandas_plugin", Path(__file__).with_name("jinja_patch_plugin_pandas.py")
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError("Could not load the verifier pandas plugin")
+        pandas_plugin = module_from_spec(spec)
+        spec.loader.exec_module(pandas_plugin)
+        plugins.append(pandas_plugin)
+        if pandas_arg is not None:
+            del args[pandas_arg:pandas_arg + 2]
+        if pandas_flag in args:
+            args.remove(pandas_flag)
     # Both runs read the base commit's pytest configuration; the agent's config files are never read.
     if os.environ.get("FC_PYTEST_CONFIG") and "-c" not in args:
         args = ["-c", os.environ["FC_PYTEST_CONFIG"], "--rootdir", repo_dir] + args
@@ -722,7 +766,7 @@ def run_pytest_and_collect(test_paths, extra_args=None, cwd=None, stream=None):
     if not any(a == "--basetemp" or a.startswith("--basetemp=") for a in args):
         import tempfile as _tempfile
         args.append("--basetemp=" + _tempfile.mkdtemp(prefix="fc-pytest-", dir="/tmp" if os.path.isdir("/tmp") else None))
-    exit_code = pytest.main(args=args, plugins=[plugin])
+    exit_code = pytest.main(args=args, plugins=plugins)
     plugin.results["exit_code"] = int(exit_code)
     plugin.results["selected_paths"] = unique_paths
     return plugin.results
@@ -1111,7 +1155,17 @@ def write_results(output):
     )
     _payload = json.dumps(output, sort_keys=True)
     logs_root.mkdir(parents=True, exist_ok=True)
-    (logs_root / "test_results.json").write_text(_payload)
+    from tempfile import NamedTemporaryFile
+
+    with NamedTemporaryFile(mode="w", dir=logs_root, delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            stream.write(_payload)
+            stream.close()
+            temp.chmod(0o644)
+            temp.replace(logs_root / "test_results.json")
+        finally:
+            temp.unlink(missing_ok=True)
     _legacy = Path("/logs/test_results.json")
     if _legacy != logs_root / "test_results.json":
         try:

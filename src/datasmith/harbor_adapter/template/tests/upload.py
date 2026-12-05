@@ -13,13 +13,16 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
+import stat
 import tarfile
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 LOG_DIR = Path("/logs")
@@ -243,38 +246,57 @@ def upload_snapshots(
 
 
 def download_snapshots(
-    base_url: str, owner: str, repo: str, issue_number: int, snapshot_dir: str | Path
+    base_url: str, owner: str, repo: str, issue_number: int, snapshot_dir: str | Path, *, status_path=None,
 ) -> bool:
-    """Download oracle snapshots from the `snapshots` storage bucket and extract them.
-
-    Prod stores the oracle baseline tarball at
-    ``snapshots/{owner}__{repo}__{issue}/oracle.tar.gz`` (rooted at ``.snapshots``), read directly
-    from storage.
-    """
+    """Stage and validate an oracle archive before making its files visible to verification."""
     snapshot_dir = Path(snapshot_dir)
-    tarball_path = Path("/tmp/oracle_snapshots.tar.gz")
-
+    status = {"state": "unavailable"}
     try:
         object_key = f"{_task_storage_prefix(owner, repo, issue_number)}/oracle.tar.gz"
-        download_url = f"{base_url}/storage/v1/object/snapshots/{object_key}"
-        data = _request(download_url, "GET", _anon_headers())
-        tarball_path.write_bytes(data)
-
-        snapshot_dir.mkdir(parents=True, exist_ok=True)
-        with tarfile.open(tarball_path, "r:gz") as tar:
-            # `filter` exists from 3.12 and in security backports; the task envs go back to 3.7.
-            if hasattr(tarfile, "data_filter"):
-                tar.extractall(path=snapshot_dir.parent, filter="data")
-            else:
-                tar.extractall(path=snapshot_dir.parent)
-
-        print(f"[upload] Downloaded oracle snapshots for {owner}/{repo}#{issue_number}")
+        data = _request(f"{base_url.rstrip('/')}/storage/v1/object/snapshots/{object_key}", "GET", _anon_headers())
+        snapshot_dir.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=snapshot_dir.parent) as temp:
+            root = Path(temp)
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+                members = tar.getmembers()
+                for member in members:
+                    path = PurePosixPath(member.name)
+                    if (not path.parts or path.parts[0] != ".snapshots" or ".." in path.parts
+                            or not (member.isdir() or member.isfile())):
+                        raise ValueError("Unexpected member in snapshot archive")
+                if hasattr(tarfile, "data_filter"):
+                    tar.extractall(path=root, members=members, filter="data")
+                else:
+                    tar.extractall(path=root, members=members)
+                while tar.fileobj.read(1 << 20):
+                    pass  # Validate the end of the gzip stream before publishing.
+            extracted = root / ".snapshots"
+            if not isinstance(json.loads((extracted / "baseline.json").read_text()), dict):
+                raise ValueError("Invalid snapshot baseline")
+            previous = root / "previous"
+            if snapshot_dir.exists() or snapshot_dir.is_symlink():
+                attrs = snapshot_dir.lstat()
+                if stat.S_ISDIR(attrs.st_mode):
+                    os.chown(extracted, attrs.st_uid, attrs.st_gid)
+                    extracted.chmod(stat.S_IMODE(attrs.st_mode))
+                snapshot_dir.rename(previous)
+            try:
+                extracted.rename(snapshot_dir)
+            except OSError:
+                if previous.exists() or previous.is_symlink():
+                    previous.rename(snapshot_dir)
+                raise
+        status["state"] = "downloaded"
         return True
-    except Exception as e:
-        print(f"[upload] WARNING: snapshot download failed ({e})")
+    except urllib.error.HTTPError as exc:
+        status.update(state="missing" if exc.code == 404 else "unavailable", http_status=exc.code)
+        return False
+    except (OSError, ValueError, tarfile.TarError, EOFError, RuntimeError) as exc:
+        print(f"[upload] WARNING: snapshot download unavailable ({exc})")
         return False
     finally:
-        tarball_path.unlink(missing_ok=True)
+        if status_path is not None:
+            Path(status_path).write_text(json.dumps(status))
 
 
 # ── Tarball and payload ──────────────────────────────────────────────────────

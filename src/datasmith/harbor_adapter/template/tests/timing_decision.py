@@ -6,45 +6,64 @@ import sys
 from pathlib import Path
 
 
+def read_object(path):
+    try:
+        value = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 def pytest_regressed(test_results, oracle_failing=()):
-    reg = (test_results or {}).get("regression") or {}
-    if "regressed" not in reg:
-        return int(reg.get("n_regressed") or 0) > 0
-    return bool(set(reg["regressed"]) - set(oracle_failing or ()))
+    ignored = set(oracle_failing or ())
+    for key in ("regression", "regression_wide"):
+        reg = (test_results or {}).get(key) or {}
+        ids = reg.get("regressed")
+        if isinstance(ids, list):
+            if set(ids) - ignored or int(reg.get("n_regressed") or 0) > len(ids):
+                return True
+        elif int(reg.get("n_regressed") or 0) > 0:
+            return True
+    return False
+
+
+def snapshot_summary_verdict(summary):
+    transitions = [v for k, v in summary.items() if "-to-" in k and type(v) is int and v >= 0]
+    regressed = bool(summary.get("pass-to-fail", 0) or summary.get("skip-to-fail", 0))
+    if regressed or summary.get("passed") is False:
+        return False
+    if sum(transitions) > 0:
+        return True
+    return None
 
 
 def snapshot_regressed(log_dir, owner, skip_libs):
-    if owner in skip_libs:
+    if owner.casefold() in {lib.strip().casefold() for lib in skip_libs}:
         return False
-    compared = regressions = 0
-    for p in Path(log_dir).glob("summary_*.json"):
-        try:
-            s = json.loads(p.read_text())
-        except Exception:  # noqa: BLE001
-            continue
-        compared += sum(v for k, v in s.items() if isinstance(v, int) and "-to-" in str(k))
-        regressions += int(s.get("pass-to-fail", 0) or 0) + int(s.get("skip-to-fail", 0) or 0)
-    if compared > 0 and regressions > 0:
+    if any(snapshot_summary_verdict(read_object(p)) is False for p in Path(log_dir).glob("summary_*.json")):
         return True
-    try:
-        st = json.loads((Path(log_dir) / "snapshot_status.json").read_text())
-    except Exception:  # noqa: BLE001
-        return False
-    return bool(st.get("timed_out")) and not st.get("base_also_timed_out")
+    status = read_object(Path(log_dir) / "snapshot_status.json")
+    return bool(status.get("timed_out")) and not status.get("base_also_timed_out")
 
 
 def decide(log_dir, patch_files, owner, oracle_failing=(), skip_libs=("dask",)):
     """"no_patch", "pytest_regression", "snapshots_regressed" or None (time the patch)."""
     if int(patch_files) == 0:
         return "no_patch"
-    try:
-        results = json.loads((Path(log_dir) / "test_results.json").read_text())
-    except Exception:  # noqa: BLE001
-        results = None
+    log_dir = Path(log_dir)
+    results = read_object(log_dir / "test_results.json")
     if pytest_regressed(results, oracle_failing):
         return "pytest_regression"
     if snapshot_regressed(log_dir, owner, set(skip_libs)):
         return "snapshots_regressed"
+    status = read_object(log_dir / "pytest_status.json")
+    if status.get("timed_out") and not status.get("inconclusive") and not status.get("base_also_timed_out"):
+        return "pytest_timed_out"
+    if status.get("inconclusive") or status.get("base_also_timed_out"):
+        return "pytest_inconclusive"
+    if owner.casefold() not in {lib.strip().casefold() for lib in skip_libs}:
+        if read_object(log_dir / "snapshot_download.json").get("state") == "unavailable":
+            return "snapshot_unavailable"
     return None
 
 
