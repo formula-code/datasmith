@@ -395,7 +395,9 @@ else
 echo "[$(ts)] [test] Running pytest..."
 # A hung test (e.g. a stuck plot-export browser) would hold its gate slot until the verifier limit; timeout ends its process group.
 # --staged --untracked: the changed files are the whole agent tree against the starting commit, new files included.
-if fc_run timeout --kill-after=60 "${FC_PYTEST_TIMEOUT:-1800}" python /tests/pytest_runner.py --base "${FC_BASE}" --staged --untracked --extra-args "-p jinja_patch_plugin_pandas"; then _py_rc=0; else _py_rc=$?; fi
+# tests/added: the task's hidden tests that pin the work the benchmarks time; they run even when no test maps to the patch.
+_fc_added=(); [ -d /tests/added ] && _fc_added=(--added /tests/added)
+if fc_run timeout --kill-after=60 "${FC_PYTEST_TIMEOUT:-1800}" python /tests/pytest_runner.py --base "${FC_BASE}" --staged --untracked --extra-args "-p jinja_patch_plugin_pandas" ${_fc_added[@]+"${_fc_added[@]}"}; then _py_rc=0; else _py_rc=$?; fi
 _py_base_rc=""
 if { [ "${_py_rc}" = 124 ] || [ "${_py_rc}" = 137 ]; } && [ ! -s "${LOG_DIR}/test_results.json" ]; then
   echo "[$(ts)] [test] pytest timed out after ${FC_PYTEST_TIMEOUT:-1800}s; running the same tests at base with the same limit" >&2

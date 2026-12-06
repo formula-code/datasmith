@@ -13,7 +13,7 @@ dicts, the same records each rendered task dir carries in ``tests/config.json``.
     # 2. reproducible render into a scratch dir (never over a live tree)
     python -m datasmith.harbor_adapter.regen render \
         --records initial_survey/rl_task_records.jsonl --out /scratch/tasks \
-        --cpus 2 --memory 16G --storage 20G [--images OUT/manifest.jsonl]
+        --cpus 2 --memory 16G --storage 20G [--images OUT/manifest.jsonl] [--added-tests added_tests.json]
 
     # 3. drift check (see stamp.py)
     python -m datasmith.harbor_adapter.regen check /scratch/tasks/*
@@ -174,6 +174,8 @@ def cmd_render(args: argparse.Namespace) -> int:
         if args.images
         else {}
     )
+    # {task_id: {file name: source}}, exported from formulacode_task_overrides by `fc-added-tests export`.
+    added = json.loads(args.added_tests.read_text()) if args.added_tests else {}
     adapter = FormulaCodeAdapter(harbor_tasks_root=out_root, force=False)
     for rec in records:
         kw = {
@@ -185,6 +187,7 @@ def cmd_render(args: argparse.Namespace) -> int:
             "rounds": args.rounds,
             "verifier_env": verifier_env,
             "restore_paths": restore.get(rec.task_dir_name),
+            "added_tests": added.get(rec.task_dir_name),
         }
         out_dir = adapter.generate_task(rec, **kw)
         row = built.get(rec.task_dir_name)
@@ -194,7 +197,8 @@ def cmd_render(args: argparse.Namespace) -> int:
         print(f"[render] {out_dir}")
     print(
         f"[render] {len(records)} task dir(s) -> {out_root} "
-        f"(rounds={args.rounds} cpus={args.cpus} memory={args.memory} storage={args.storage})"
+        f"(rounds={args.rounds} cpus={args.cpus} memory={args.memory} storage={args.storage}; "
+        f"added tests for {sum(1 for r in records if added.get(r.task_dir_name))})"
     )
     problems = check_task_dirs(out_root / r.task_dir_name for r in records)
     for line in problems:
@@ -260,6 +264,9 @@ def main(argv: list[str] | None = None) -> int:
     rn.add_argument("--no-pytest", action="store_true")
     rn.add_argument(
         "--images", type=Path, help="built-images manifest.jsonl; pins each task's verified image in task.toml"
+    )
+    rn.add_argument(
+        "--added-tests", type=Path, help="json {task_id: {file name: source}}; written to each task's tests/added/"
     )
     rn.add_argument(
         "--force", action="store_true", help="render into a non-empty output root (overwrites per task dir)"

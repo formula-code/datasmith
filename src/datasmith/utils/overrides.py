@@ -13,6 +13,10 @@ PR. It has no ``anon`` grant, so the host reads it for the build and the trial:
     task's ``[verifier.env]`` section. Input to the ``dilution_ratio``
     invariant.
 
+``added_tests``
+    Hidden pytest files that pin the work the benchmarks time. The render
+    writes them to the task's ``tests/added/``.
+
 A failed lookup is not fatal: it means "no override", and the matching
 invariants skip.
 """
@@ -46,7 +50,7 @@ def all_overrides(*, refresh: bool = False) -> dict[TaskKey, dict[str, Any]]:
         return _ALL_CACHE
 
     try:
-        rows = fetch_all(TABLE, select="owner, repo, issue_number, benchmark_dest, expected_n")
+        rows = fetch_all(TABLE, select="owner, repo, issue_number, benchmark_dest, expected_n, added_tests")
     except Exception:
         logger.warning(
             "Could not read %s; proceeding without overrides. The "
@@ -103,3 +107,11 @@ def expected_n_for(overrides: dict[TaskKey, dict[str, Any]], key: TaskKey) -> in
         return int(raw)
     except (TypeError, ValueError):
         return None
+
+
+def added_tests_for(overrides: dict[TaskKey, dict[str, Any]], key: TaskKey) -> dict[str, str]:
+    """``{file name: source}`` of the task's checked hidden tests, or ``{}`` when none are stored."""
+    row = overrides.get(key) or {}
+    value = row.get("added_tests") or {}
+    files = value.get("files") if isinstance(value, dict) else None
+    return dict(files) if isinstance(files, dict) else {}
