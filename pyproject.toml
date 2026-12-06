@@ -35,6 +35,7 @@ dependencies = [
 [project.scripts]
 fc-data = "datasmith.update.cli:main"
 fc-render-tasks = "datasmith.harbor_adapter.regen:main"
+fc-added-tests = "datasmith.added_tests.cli:main"
 fc-measure = "datasmith.measurement.cli:main"
 fc-build-tasks = "datasmith.runners.build_task_images:main"
 
@@ -80,7 +81,7 @@ packages = ["src/datasmith"]
 
 [tool.mypy]
 files = ["src"]
-exclude = ["src/datasmith/agents/templates/", "src/datasmith/docker/templates/", "src/datasmith/harbor_adapter/template/"]
+exclude = ["src/datasmith/agents/templates/", "src/datasmith/docker/templates/", "src/datasmith/harbor_adapter/template/", "src/datasmith/added_tests/image/"]
 disallow_untyped_defs = true
 disallow_any_unimported = true
 no_implicit_optional = true
@@ -106,7 +107,7 @@ markers = [
 target-version = "py312"
 line-length = 120
 fix = true
-extend-exclude = ["archive/", "dataset/", "scratch/", "src/datasmith/docker/templates/", "src/datasmith/agents/templates/", "src/datasmith/harbor_adapter/template/"]
+extend-exclude = ["archive/", "dataset/", "scratch/", "src/datasmith/docker/templates/", "src/datasmith/agents/templates/", "src/datasmith/harbor_adapter/template/", "src/datasmith/added_tests/image/"]
 force-exclude = true
 
 [tool.ruff.lint]
@@ -184,7 +185,7 @@ branch = true
 source = ["src"]
 
 [tool.deptry]
-exclude = ["src/datasmith/docker/templates/", "src/datasmith/agents/templates/", "src/datasmith/harbor_adapter/template/"]
+exclude = ["src/datasmith/docker/templates/", "src/datasmith/agents/templates/", "src/datasmith/harbor_adapter/template/", "src/datasmith/added_tests/image/"]
 ignore = ["DEP003"]
 [tool.deptry.per_rule_ignores]
 DEP001 = ["tomllib", "tomli"]
