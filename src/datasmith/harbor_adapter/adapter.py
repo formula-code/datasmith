@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -66,6 +67,26 @@ def _write(path: Path, text: str, executable: bool = False) -> None:
         path.chmod(0o755)
 
 
+def added_tests_sha(files: dict[str, str]) -> str:
+    """sha256 over the added test files, by name; fc-added-tests stores the same value."""
+    h = hashlib.sha256()
+    for name, source in sorted(files.items()):
+        h.update(name.encode() + b"\0" + source.encode() + b"\0")
+    return h.hexdigest()
+
+
+def _write_added_tests(added_dir: Path, files: dict[str, str], task_id: str) -> None:
+    if added_dir.exists():
+        rmtree(added_dir)
+    if not files:
+        return
+    added_dir.mkdir()
+    for name, source in sorted(files.items()):
+        if Path(name).name != name or not name.endswith(".py"):
+            raise ValueError(f"{task_id}: bad added test file name {name!r}")
+        _write(added_dir / name, source)
+
+
 class FormulaCodeAdapter:
     def __init__(self, harbor_tasks_root: Path, force: bool = False) -> None:
         self.out_root = Path(harbor_tasks_root)
@@ -89,6 +110,7 @@ class FormulaCodeAdapter:
         expected_n: int | None = None,
         restore_paths: list[str] | None = None,
         docker_image: str | None = None,
+        added_tests: dict[str, str] | None = None,
     ) -> Path:
         """Render the Harbor task dir for ``rec``.
 
@@ -97,6 +119,7 @@ class FormulaCodeAdapter:
         dilution_ratio invariant; ``None`` emits no key, so the invariant skips.
         ``restore_paths`` are repo files the image puts back to the base commit (base_restore.json).
         ``docker_image`` pins a built task image in task.toml.
+        ``added_tests`` (``{file name: source}``) go to ``tests/added/``; test.sh always runs them.
         """
         rounds = DATASMITH_LSV_ROUNDS if rounds is None else rounds
         out_dir = self.out_root / rec.task_dir_name
@@ -111,6 +134,7 @@ class FormulaCodeAdapter:
         # The Dockerfile's baseline measurement runs lsv_init.py at image build, before /tests exists.
         for name in ("lsv_init.py", "project_imports.py"):
             copy2(self.template_dir / "tests" / name, env / name)
+        _write_added_tests(tests / "added", added_tests or {}, rec.task_id)
         if restore_paths:
             copy2(self.template_dir / "environment" / "restore_base.sh", env / "restore_base.sh")
             copy2(self.template_dir / "tests" / "rebuild.sh", env / "rebuild.sh")
@@ -169,5 +193,6 @@ class FormulaCodeAdapter:
             timeout_sec=timeout_sec,
             run_pytest=run_pytest,
             base_image=rec.container_name,
+            added_tests_sha=added_tests_sha(added_tests) if added_tests else None,
         )
         return out_dir

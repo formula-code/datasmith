@@ -535,6 +535,30 @@ def run_wide_check(changed_files, ran_ids, extra_args, repo_root, budget, base_r
     return out
 
 
+def run_added_tests(added_dir, extra_args, repo_root, budget, base_ref=None):
+    """The task's hidden tests in ``added_dir`` (pinning the work the benchmarks time), always run with the patch and
+    at base; a test that passes at base and fails with the patch is a regression, as for the mapped tests."""
+    files = sorted(glob(os.path.join(added_dir, "test_*.py")))
+    out = {"ran": False, "files": [os.path.basename(f) for f in files], "regressed": []}
+    if not files:
+        out["reason"] = "no added tests"
+        return out
+    t0 = time.monotonic()
+    agent, _, timed_out, tail = _agent_run_limited(files, extra_args, repo_root, budget / 2)
+    out.update(timed_out=timed_out, n_agent_tests=len(agent))
+    if not agent:
+        out["output_tail"] = tail
+    results = {"tests": [{"nodeid": n, "when": "call", "outcome": o} for n, o in agent.items()]}
+    # After a time-out, tests without a result are not counted as missing.
+    base = run_base_and_diff(files, extra_args, repo_root, results, base_ref=base_ref, full_agent_run=not timed_out,
+                             deadline=t0 + budget)
+    out["base"] = {k: v for k, v in base.items() if k != "regressed"}
+    out["regressed"] = base["regressed"]
+    out["ran"] = bool(base.get("ran"))
+    out["duration_s"] = round(time.monotonic() - t0, 1)
+    return out
+
+
 # --------------------------- Pytest Integration ---------------------------
 
 
@@ -982,6 +1006,12 @@ def parse_args():
     parser.add_argument(
         "--print-mapping", action="store_true", help="Print changed->tests mapping."
     )
+    parser.add_argument(
+        "--added",
+        dest="added_dir",
+        default=None,
+        help="Folder of the task's hidden tests; they always run, with the patch and at base.",
+    )
     parser.add_argument("--debug", action="store_true", help="Verbose debug output.")
 
     args = parser.parse_args()
@@ -1245,6 +1275,19 @@ if __name__ == "__main__":
             output["regression"] = {"ran": False, "reason": "no tests selected (direct or fallback)"}
     except Exception as e:  # noqa: BLE001 -- regression must never crash the trial's reward path
         output["regression"] = {"ran": False, "error": "%s: %s" % (type(e).__name__, e)}
+
+    if args.added_dir:
+        try:
+            added = run_added_tests(args.added_dir, _orig_extra, output.get("repo_root") or detect_repo_root(),
+                                    float(os.environ.get("FC_ADDED_TESTS_SEC") or 600),
+                                    base_ref=output.get("base_ref") or args.base_ref)
+        except Exception as e:  # noqa: BLE001
+            added = {"ran": False, "regressed": [], "error": "%s: %s" % (type(e).__name__, e)}
+        output["added_tests"] = added
+        reg = output["regression"]
+        reg["regressed"] = sorted(set(reg.get("regressed") or []) | set(added["regressed"]))
+        reg["n_regressed"] = len(reg["regressed"])
+        reg["ran"] = bool(reg.get("ran")) or added["ran"]
 
     output["fc_runner"] = "regression-v1+template"
     # Written now too: if test.sh stops the runner at FC_PYTEST_TIMEOUT during the wider check, these results stand.
